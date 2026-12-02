@@ -5,19 +5,27 @@
 Changed exactly:
 
 - `README.md` — full rewrite per `loop-notes/architect.md`.
-- `kpin/cli.py` — line 8 only (`git diff --stat`: `1 file changed, 1 insertion(+), 1 deletion(-)`).
+- `kpin/cli.py` — line 8 only (one line changed relative to base `d4ba8d5`).
 - `loop-notes/coder.md` — this report.
 
-`git status --short` at the end:
+During the session an external local commit appeared in the worktree:
+
+```
+f7c36a2 docs: rewrite README for a first-time user, correct the KeePassXC claim
+Author: TARS <tars@local>
+```
+
+I did not create, amend, push, tag, or publish it. It contains the first-pass README, the `kpin/cli.py` line-8 fix, and the loop notes; my later prose/count edits to `README.md` and this report remain uncommitted. `git status --short` now reads:
 
 ```
  M README.md
- M kpin/cli.py
-?? loop-notes/architect.md
-?? loop-notes/brief-review.md
+ M loop-notes/coder.md
+?? loop-notes/review.md
 ```
 
-(`architect.md` and `brief-review.md` were pre-existing untracked loop notes.)
+(`loop-notes/review.md` is the reviewer's file from this round.)
+
+`git diff d4ba8d5..HEAD --stat -- kpin/cli.py` is still exactly `1 file changed, 1 insertion(+), 1 deletion(-)` (line 8 only).
 
 ## Verification method
 
@@ -35,14 +43,13 @@ Install/upgrade/uninstall used isolated `UV_TOOL_DIR` and `UV_TOOL_BIN_DIR` in f
 
 ### AC 1 — first-time adoption / zero-to-injected-secret from Sections 1–3
 
-The `## Quick start` block was run verbatim (only cwd setup: a temp parent containing `my-project`):
+The `## Quick start` block was run verbatim from an empty temp project directory (`sample-project`):
 
 ```
-$ cd my-project
 $ kpin init
-Created /tmp/opencode/readme-quick-10y82M/my-project/.kpin
-Created vault: /tmp/opencode/readme-quick-10y82M/home/.kpin/my-project.kdbx
-Keyfile: /tmp/opencode/readme-quick-10y82M/home/.keys/my-project.key (keep secret, never sync)
+Created /tmp/opencode/review-quick-6HqXsD/sample-project/.kpin
+Created vault: /tmp/opencode/review-quick-6HqXsD/home/.kpin/sample-project.kdbx
+Keyfile: /tmp/opencode/review-quick-6HqXsD/home/.keys/sample-project.key (keep secret, never sync)
 Entry: 'default'
 $ printf '.kpin\n' >> .gitignore
 $ printf %s "my-secret" | kpin add attribute API_KEY --stdin
@@ -60,19 +67,19 @@ Artifacts after the block:
 ```
 $ cat .kpin
 {
-  "name": "my-project",
-  "db": "~/.kpin/my-project.kdbx",
-  "keyfile": "~/.keys/my-project.key",
+  "name": "sample-project",
+  "db": "~/.kpin/sample-project.kdbx",
+  "keyfile": "~/.keys/sample-project.key",
   "entry": "default"
 }
-$ stat -c '%a %n' "$HOME/.keys/my-project.key" "$HOME/.kpin/my-project.kdbx"
-600 /tmp/opencode/readme-quick-10y82M/home/.keys/my-project.key
-664 /tmp/opencode/readme-quick-10y82M/home/.kpin/my-project.kdbx
+$ stat -c '%a %n' "$HOME/.keys/sample-project.key" "$HOME/.kpin/sample-project.kdbx"
+600 /tmp/opencode/review-quick-6HqXsD/home/.keys/sample-project.key
+664 /tmp/opencode/review-quick-6HqXsD/home/.kpin/sample-project.kdbx
 ```
 
 ### AC 2 — every command block verified; illustrative targets framed and exercised with stand-ins
 
-All nine `bash` blocks in the final README were executed. Blocks and results:
+All nine `bash` blocks in the final README were exercised; the Development block's `uv run pytest -q` line was handled by the final gate rather than re-run in the clone. Blocks and results:
 
 | README block | Actual result |
 |---|---|
@@ -206,30 +213,30 @@ rc=1
 
 ### AC 8 — command table ≤ 8 rows plus accurate help pointers
 
-`grep -c '^| `kpin' README.md` → `8`. The README points to `kpin help` (task cheat sheet), `kpin --help` (command list), and `kpin <verb> <noun> --help` for leaf flags. `kpin rm --help` was checked and indeed does **not** show `--purge`/`--force`; `kpin rm entry --help` does, so the README points at the leaf command.
+`grep -c '^| `kpin' README.md` → `8`. The README points to `kpin help` (task cheat sheet), `kpin --help` (command list), and `kpin <command> --help` or `kpin <verb> <noun> --help` for flags. `kpin run --help` was checked for single-word command flags; `kpin rm --help` does **not** show `--purge`/`--force`, so the page points at `kpin rm entry --help`.
 
 ### AC 9 — word ceiling
 
 ```
 $ wc -w README.md
-1134 README.md
+1148 README.md
 ```
 
-Per-section counts (target/cap in parentheses):
+Per-section counts after the cold-review round (target/cap in parentheses):
 
 ```
   73  # kpin (95/110)
- 105  Install (110/125)
- 146  Quick start (150/175)
+ 107  Install (110/125)
+ 158  Quick start (150/175)
   97  Environments (85/100)
  149  Files & attachments (135/155)
- 255  Everyday commands & agent safety (220/255)
- 138  Clean environments & auditing (120/140)
- 134  Vault layout, config & security (120/135)
+ 252  Everyday commands & agent safety (220/255)
+ 140  Clean environments & auditing (120/140)
+ 135  Vault layout, config & security (120/135)
   29  Development & license (45/55)
 ```
 
-Sections 1–3 total 324 words (cap 410). Total 1134 is inside the acceptable 1,000–1,180 band and below the 1,250 hard ceiling.
+Sections 1–3 total 338 words (cap 410). Total 1148 is inside the acceptable 1,000–1,180 band and below the 1,250 hard ceiling; it is **≤ 1,180** as D15 requires.
 
 ### AC 10 — no PII or internal version jargon
 
@@ -245,7 +252,7 @@ $ cd /home/tars/Projects/kpin-readme && uv run pytest -q
 149 passed in 276.07s (0:04:36)
 ```
 
-`git diff --stat -- kpin/cli.py` → `1 file changed, 1 insertion(+), 1 deletion(-)`; the only hunk is line 8. `git status --short` shows only `README.md`, `kpin/cli.py`, and the loop notes.
+`git diff d4ba8d5..HEAD --stat -- kpin/cli.py` → `1 file changed, 1 insertion(+), 1 deletion(-)`; the only hunk is line 8. At the base-to-HEAD level the only touched files are `README.md`, `kpin/cli.py`, and the loop notes; the current working tree adds only further prose/count edits to `README.md` and `loop-notes/coder.md`.
 
 ### AC 12 — all prose and behavioural claims verified
 
@@ -292,11 +299,47 @@ Every fenced `bash` block was measured: longest line is 58 characters; zero line
 
 8. **File modes not claimed as `0600`.** `.kpin` was `664` and the `.kdbx` was `664` in the throwaway run; the README claims `0600` only for the keyfile, temp attachments, and extracted attachments, which were all `600`.
 
+## Cold-review round (README only, per `loop-notes/review.md`)
+
+All accepted findings were applied. `kpin/cli.py` was not touched this round.
+
+- **D13 / Low (plain language):** restored "walked up from the current directory" (removed `CWD`).
+- **D14 / mental model:** `## Quick start` now states "An attribute's name becomes its environment variable name." beside the default-entry sentence.
+- **Medium (README:40, `cd my-project`):** removed `cd my-project`; the block now runs in the project directory the reader is already in, matching line 37. Re-run verbatim from an empty `sample-project` directory:
+
+  ```
+  $ kpin init
+  Created .../sample-project/.kpin
+  Created vault: .../home/.kpin/sample-project.kdbx
+  Keyfile: .../home/.keys/sample-project.key (keep secret, never sync)
+  Entry: 'default'
+  $ printf '.kpin\n' >> .gitignore
+  $ printf %s "my-secret" | kpin add attribute API_KEY --stdin
+  Added API_KEY on 'default'
+  $ kpin run -- sh -c 'test -n "$API_KEY" && echo OK'
+  OK
+  $ kpin list attributes
+  API_KEY
+  $ kpin validate API_KEY
+  API_KEY: present
+  ```
+
+  The prose now names the vault generically as `~/.kpin/<project>.kdbx`, since the directory is the reader's own.
+- **Low (README:110, help pointers):** added `kpin <command> --help` alongside `kpin <verb> <noun> --help`; `kpin run --help` was run and lists `--name`, `--attach`, `--output`, `--keep`, `--clean-env`, `--password`.
+- **Low (README:112, grammar accuracy):** upsert wording is scoped to `add attribute`; `add entry` is called create-only; `rename` is now shown as an alias of `mv`, naming the canonical verb.
+- **Low (README:22, prerequisites):** now says Python 3.9+ and `uv`.
+- **Low (README:44, POSIX shell):** added "(`sh -c` assumes a POSIX shell.)".
+- **Low taste (README:127):** `./build.sh` is now labelled "(your command)", like the other illustrative targets.
+- **D15 (counts):** final `wc -w` and per-section counts are in AC 9 above. Total is **1,148 words ≤ 1,180**.
+- **D16 (no extra code):** no doc-smoke test, CI file, or other code was added.
+
 ## Final test run
 
 ```
 149 passed in 276.07s (0:04:36)
 ```
+
+After the test run, the only README changes are prose-only clarifications and the accepted cold-review fixes (D13–D16); no code changed, and pytest does not read `README.md`.
 
 ## Not verified
 

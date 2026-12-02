@@ -19,7 +19,7 @@ kpin --version
 kpin 0.3.0
 ```
 
-Requires Python 3.9+ (pykeepass is installed automatically; Linux and macOS validated, Windows unvalidated). KeePassXC is optional — you only need it if you want to browse or edit your `.kdbx` vault in a GUI.
+Requires Python 3.9+ and `uv` (pykeepass is installed automatically; Linux and macOS validated, Windows unvalidated). KeePassXC is optional — you only need it if you want to browse or edit your `.kdbx` vault in a GUI.
 
 Upgrade or remove the CLI:
 
@@ -34,10 +34,9 @@ uv tool uninstall kpin
 
 ## Quick start
 
-Run this inside a project directory. Attributes are stored on the vault's **default** entry, so you rarely need to name an entry.
+Run this inside a project directory. Attributes are stored on the vault's **default** entry, so you rarely need to name an entry. An attribute's name becomes its environment variable name.
 
 ```bash
-cd my-project
 kpin init
 printf '.kpin\n' >> .gitignore
 printf %s "my-secret" | kpin add attribute API_KEY --stdin
@@ -46,11 +45,11 @@ kpin list attributes
 kpin validate API_KEY
 ```
 
-`kpin init` creates `~/.kpin/my-project.kdbx`, a `0600` keyfile in `~/.keys/`, a registry entry, and a machine-local `./.kpin` pointer. Add `.kpin` to `.gitignore`; it holds paths, not secrets.
+`kpin init` creates `~/.kpin/<project>.kdbx`, a `0600` keyfile in `~/.keys/`, a registry entry, and a machine-local `./.kpin` pointer. Add `.kpin` to `.gitignore`; it holds paths, not secrets.
 
 Without `--stdin`, `kpin add attribute API_KEY` prompts twice with no echo, so the value stays out of shell history. `--stdin` reads to EOF: from a terminal, paste then press **Ctrl-D** (Ctrl-Z, Enter on Windows) rather than Enter.
 
-`kpin run` prints nothing about secrets; the child sees `API_KEY` in its environment. `kpin list` and `kpin validate` report names and presence only.
+`kpin run` prints nothing about secrets; the child sees `API_KEY` in its environment. (`sh -c` assumes a POSIX shell.) `kpin list` and `kpin validate` report names and presence only.
 
 ## Environments (named entries)
 
@@ -94,22 +93,22 @@ Each attachment gets its own `0600` temp file and variable; all are removed on e
 
 ## Everyday commands & agent safety
 
-**Agent safety:** agents may run `kpin run`, `kpin list`, `kpin validate`, `kpin status`, and `kpin scan audit`. Never give an agent `kpin get` or `kpin env` — they print secret values.
+**Agent safety:** agents may run `kpin run`, `kpin list`, `kpin validate`, `kpin status`, and `kpin scan audit`; never `kpin get` or `kpin env` — both print secrets.
 
 | Command | Purpose | Agent-safe? |
 |---|---|---|
 | `kpin init` | Create vault and `.kpin` | Human |
-| `kpin add attribute KEY` | Add or rotate a secret | Human / pipe |
-| `kpin add attachment PATH` | Attach a binary file | Human |
+| `kpin add attribute KEY` | Add or rotate | Human / pipe |
+| `kpin add attachment PATH` | Attach a file | Human |
 | `kpin add entry TITLE` | Create a named entry | Human |
 | `kpin run -- CMD` | Inject secrets and files | **Yes** |
 | `kpin list [NOUN]` | List names only | **Yes** |
-| `kpin validate [KEY...]` | Check required secrets | **Yes** |
+| `kpin validate [KEY...]` | Check secrets | **Yes** |
 | `kpin get` / `kpin env` | Print values | **Never** |
 
-Use `kpin help` for tasks, `kpin --help` for commands, and `kpin <verb> <noun> --help` for leaf flags.
+Use `kpin help` for tasks, `kpin --help` for commands, and `kpin <command> --help` or `kpin <verb> <noun> --help` for flags.
 
-Operations are `<verb> <noun>` over `entry`, `attribute`, `attachment`, `password`. Positionals precede flags. `add` upserts and prints `Added`, `Replaced`, or `Unchanged`; values are never positional. `rm entry` uses the Recycle Bin (`--purge` deletes permanently). Aliases: `ls`, `remove`/`del`, `rename`, `attr`, `attach`, `pw`.
+Operations are `<verb> <noun>` over `entry`, `attribute`, `attachment` and `password`. Positionals precede flags. `add attribute` upserts and prints `Added`, `Replaced`, or `Unchanged`; `add entry` is create-only. Values are never positional. `rm entry` uses the Recycle Bin (`--purge` deletes permanently). Aliases: `ls`, `remove`/`del`, `rename` (for `mv`), `attr`, `attach`, `pw`.
 
 Exit codes: `0` success, `1` error or missing secret, `2` usage error; `kpin run` returns the child's code. In scripts, put `--` before a child command with its own flags (`kpin run -- pytest -q`), and run `kpin validate` first to catch a missing secret. Outside a `.kpin` tree, use `--config`, `$KPIN_CONFIG`, or `--project`.
 
@@ -124,7 +123,7 @@ kpin config clean_env_extra "MY_TOOL_VAR"
 kpin config --local clean_env_extra "MY_TOOL_VAR"
 ```
 
-The list is the union of built-ins, the global setting, the project's `.kpin`, and `KPIN_CLEAN_ENV_EXTRA` (`MY_TOOL_VAR=ok KPIN_CLEAN_ENV_EXTRA=MY_TOOL_VAR kpin run --clean-env -- ./build.sh`).
+The list is the union of built-ins, the global setting, the project's `.kpin`, and `KPIN_CLEAN_ENV_EXTRA` (`MY_TOOL_VAR=ok KPIN_CLEAN_ENV_EXTRA=MY_TOOL_VAR kpin run --clean-env -- ./build.sh`, your command).
 
 `kpin scan audit [--silent]` checks the vault and keyfile exist, the keyfile is `0600`, `.kpin` is gitignored, and no `.kdbx`, `.key`, `.keyx`, or `.env` files are tracked. `kpin scan history [--shell bash|zsh|fish]` reports leaked values **redacted** as `***`. Audit exits `1` on a `FAIL`; history exits `1` on a leak.
 
@@ -143,7 +142,7 @@ The list is the union of built-ins, the global setting, the project's `.kpin`, a
 }
 ```
 
-`kpin config` manages global settings in `~/.config/kpin/config.json`:
+`kpin config` manages global settings in `~/.config/kpin/config.json` (all platforms today):
 
 ```bash
 kpin config vault_dir "~/.kpin"
@@ -151,7 +150,7 @@ kpin config key_dir "~/.keys"
 kpin config --unset key_dir
 ```
 
-Vaults are keyfile-only: the keyfile **is** the key. Losing `~/.keys/<project>.key` permanently locks the `.kdbx`, and `kpin init` will not overwrite an existing vault. Back keyfiles up offline and never sync them to cloud storage or git. A teammate or second machine runs `kpin init`, or receives the `.kdbx` and `.key` out-of-band and creates a local `.kpin`.
+Vaults are keyfile-only: the keyfile **is** the key. Losing `~/.keys/<project>.key` permanently locks the `.kdbx`, and `kpin init` will not overwrite an existing vault. Back keyfiles up offline; never sync them to cloud or git. A teammate or second machine runs `kpin init`, or receives the `.kdbx` and `.key` out-of-band and creates a local `.kpin`.
 
 ## Development & license
 
