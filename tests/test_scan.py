@@ -291,3 +291,108 @@ def test_scan_history_flags_value_flag(isolated_env, monkeypatch):
     for leak in ("leaked-one", "leaked-two", "leaked-three"):
         assert leak not in r["out"]
     assert r["out"].count("***") == 3
+
+
+def _write_local(project, mock_vault):
+    project.mkdir()
+    (project / ".kpin").write_text(
+        json.dumps(
+            {
+                "name": "mock",
+                "db": str(mock_vault["db"]),
+                "keyfile": str(mock_vault["keyfile"]),
+                "entry": mock_vault["entry"],
+            }
+        )
+    )
+
+
+def test_scan_bare_matches_audit_clean_vault(isolated_env, mock_vault, monkeypatch):
+    project = mock_vault["home"] / "proj"
+    _write_local(project, mock_vault)
+    monkeypatch.chdir(project)
+    bare = run_cli(["scan"])
+    audit = run_cli(["scan", "audit"])
+    assert bare["rc"] == 0
+    assert bare["err"] == ""
+    assert bare == audit
+    assert "OK: vault database present" in bare["out"]
+    assert "OK: keyfile present" in bare["out"]
+    assert "SKIP: not a git repo" in bare["out"]
+    assert "FAIL" not in bare["out"]
+
+
+def test_scan_bare_matches_audit_on_fail(isolated_env, mock_vault, monkeypatch):
+    project = mock_vault["home"] / "proj"
+    _write_local(project, mock_vault)
+    mock_vault["db"].unlink()
+    monkeypatch.chdir(project)
+    bare = run_cli(["scan"])
+    audit = run_cli(["scan", "audit"])
+    assert bare["rc"] == 1
+    assert bare["err"] == ""
+    assert bare == audit
+    assert "FAIL: vault database missing" in bare["out"]
+
+
+def test_scan_bare_matches_audit_git_fail(isolated_env, mock_vault, monkeypatch):
+    project = mock_vault["home"] / "proj"
+    _write_local(project, mock_vault)
+    _init_git(project)
+    _git(project, "add", ".kpin")
+    monkeypatch.chdir(project)
+    bare = run_cli(["scan"])
+    audit = run_cli(["scan", "audit"])
+    assert bare["rc"] == 1
+    assert bare["err"] == ""
+    assert bare == audit
+    assert ".kpin is tracked in git" in bare["out"]
+
+
+def test_scan_bare_no_vault_matches_audit(isolated_env):
+    bare = run_cli(["scan"])
+    audit = run_cli(["scan", "audit"])
+    assert bare["rc"] == 1
+    assert bare["out"] == ""
+    assert bare == audit
+    assert "No vault configured" in bare["err"]
+
+
+def test_scan_audit_silent_still_hides_skip(isolated_env, mock_vault, monkeypatch):
+    project = mock_vault["home"] / "proj"
+    _write_local(project, mock_vault)
+    monkeypatch.chdir(project)
+    loud = run_cli(["scan", "audit"])
+    quiet = run_cli(["scan", "audit", "--silent"])
+    assert loud["rc"] == 0
+    assert "SKIP: not a git repo" in loud["out"]
+    assert quiet["rc"] == 0
+    assert "SKIP" not in quiet["out"]
+    assert "OK: vault database present" in quiet["out"]
+
+
+def test_scan_usage_errors_not_masked(isolated_env):
+    r = run_cli(["scan", "bogus"])
+    assert r["rc"] == 2 and "invalid choice" in r["err"]
+    r = run_cli(["scan", "--silent"])
+    assert r["rc"] == 2 and "unrecognized arguments" in r["err"]
+    r = run_cli(["scan", "--project", "mock"])
+    assert r["rc"] == 2 and "invalid choice" in r["err"]
+    r = run_cli(["scan", "--config", str(isolated_env["cfg_file"])])
+    assert r["rc"] == 2 and "invalid choice" in r["err"]
+    r = run_cli(["scan", "history", "--silent"])
+    assert r["rc"] == 2 and "unrecognized arguments" in r["err"]
+    r = run_cli(["scan", "--silent", "history"])
+    assert r["rc"] == 2 and "unrecognized arguments" in r["err"]
+
+
+def test_scan_history_unaffected_by_scan_defaults(isolated_env, monkeypatch):
+    home = isolated_env["home"]
+    hist = home / ".bash_history"
+    hist.write_text("kpin add attribute API_KEY leaked-val\n")
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    r = run_cli(["scan", "history", "--shell", "bash"])
+    assert r["rc"] == 1
+    assert "WARN" in r["out"]
+    assert "leaked-val" not in r["out"]
+    assert "kpin add attribute API_KEY ***" in r["out"]
