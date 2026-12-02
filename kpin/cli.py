@@ -5,7 +5,7 @@ Resolves a per-project vault (via a local `.kpin` file or a global registry),
 then reads/decrypts secrets and injects them into a child process without
 printing values to stdout.
 
-Requires: Python 3.9+, pykeepass, keepassxc-cli (optional, for init).
+Requires: Python 3.9+, pykeepass. KeePassXC is optional (GUI browsing/editing only).
 
 Config resolution order:
   1. --config <path>
