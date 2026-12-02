@@ -144,3 +144,26 @@ def test_cross_platform_legacy_macos_path_fallback(isolated_env, mock_vault):
     assert r["rc"] == 0
     assert "project: legacy_macos" in r["out"]
     assert str(mock_vault["db"]) in r["out"]
+
+
+def test_project_flag_beats_local_kpin(isolated_env, write_registry, mock_vault):
+    """An explicit flag must outrank implicit .kpin discovery (v9 change)."""
+    write_registry()
+    project_dir = mock_vault["home"] / "with_local_pointer"
+    project_dir.mkdir()
+    (project_dir / ".kpin").write_text(
+        json.dumps(
+            {
+                "name": "local-name",
+                "db": str(mock_vault["db"]),
+                "keyfile": str(mock_vault["keyfile"]),
+                "entry": mock_vault["other"],
+            }
+        )
+    )
+    r = run_cli(["status"], cwd=str(project_dir))
+    assert "project: local-name" in r["out"]
+
+    r = run_cli(["status", "--project", "mock"], cwd=str(project_dir))
+    assert r["rc"] == 0
+    assert "project: mock" in r["out"]

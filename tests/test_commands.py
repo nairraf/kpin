@@ -1,12 +1,13 @@
 import sys
 from pathlib import Path
 
+from kpin import cli
 from tests.helpers import run_cli
 
 
 def test_set_get_attribute_roundtrip(isolated_env, mock_vault):
     cfg = str(mock_vault["home"] / "cfg.json")
-    r = run_cli(["set", "attribute", "MOCK_SET_1", "V1", "--config", cfg])
+    r = run_cli(["add", "attribute", "MOCK_SET_1", "--value", "V1", "--config", cfg])
     assert r["rc"] == 0
     assert "MOCK_SET_1" in r["out"]
     r2 = run_cli(["get", "attribute", "MOCK_SET_1", "--config", cfg])
@@ -24,12 +25,179 @@ def test_get_missing_attribute(isolated_env, mock_vault):
 def test_set_attribute_stdin(isolated_env, mock_vault):
     cfg = str(mock_vault["home"] / "cfg.json")
     r = run_cli(
-        ["set", "attribute", "MOCK_STDIN", "--stdin", "--config", cfg],
+        ["add", "attribute", "MOCK_STDIN", "--stdin", "--config", cfg],
         input="from-stdin\n",
     )
     assert r["rc"] == 0
     r2 = run_cli(["get", "attribute", "MOCK_STDIN", "--config", cfg])
     assert r2["out"].strip() == "from-stdin"
+
+
+def test_abbreviated_long_flag_is_rejected(isolated_env, mock_vault):
+    """`--std` used to abbreviate to `--stdin` and block silently on a TTY."""
+    cfg = str(mock_vault["home"] / "cfg.json")
+    r = run_cli(["add", "attribute", "MOCK_ABBREV", "--std", "--config", cfg])
+    assert r["rc"] == 2
+    assert "--std" in r["err"]
+    r2 = run_cli(["get", "attribute", "MOCK_ABBREV", "--config", cfg])
+    assert r2["rc"] == 1
+
+
+def test_set_attribute_stdin_tty_explains_eof(isolated_env, mock_vault):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    r = run_cli(
+        ["add", "attribute", "MOCK_TTY_STDIN", "--stdin", "--config", cfg],
+        input="from-pipe\n",
+        stdin_tty=True,
+    )
+    assert r["rc"] == 0
+    assert "Ctrl-D" in r["err"]
+    r2 = run_cli(["get", "attribute", "MOCK_TTY_STDIN", "--config", cfg])
+    assert r2["out"].strip() == "from-pipe"
+
+
+def test_set_attribute_prompts_when_interactive(isolated_env, mock_vault, monkeypatch):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    answers = iter(["prompted-value", "prompted-value"])
+    prompts = []
+
+    def fake_getpass(prompt=""):
+        prompts.append(prompt)
+        return next(answers)
+
+    monkeypatch.setattr(cli.getpass, "getpass", fake_getpass)
+    r = run_cli(["add", "attribute", "MOCK_PROMPT", "--config", cfg], stdin_tty=True)
+    assert r["rc"] == 0
+    assert len(prompts) == 2 and "MOCK_PROMPT" in prompts[0]
+    r2 = run_cli(["get", "attribute", "MOCK_PROMPT", "--config", cfg])
+    assert r2["out"].strip() == "prompted-value"
+
+
+def test_set_attribute_prompt_mismatch_saves_nothing(
+    isolated_env, mock_vault, monkeypatch
+):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    answers = iter(["one", "two"])
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": next(answers))
+    r = run_cli(["add", "attribute", "MOCK_TYPO", "--config", cfg], stdin_tty=True)
+    assert r["rc"] == 1
+    assert "did not match" in r["err"]
+    r2 = run_cli(["get", "attribute", "MOCK_TYPO", "--config", cfg])
+    assert r2["rc"] == 1
+
+
+def test_set_password_prompts_when_interactive(isolated_env, mock_vault, monkeypatch):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    answers = iter(["pw-one", "pw-one"])
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": next(answers))
+    r = run_cli(["add", "password", "--config", cfg], stdin_tty=True)
+    assert r["rc"] == 0
+    r2 = run_cli(["get", "password", "--config", cfg])
+    assert r2["out"].strip() == "pw-one"
+
+
+def test_set_attribute_missing_value_non_interactive(isolated_env, mock_vault):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    r = run_cli(["add", "attribute", "MOCK_NO_VALUE", "--config", cfg], input="")
+    assert r["rc"] == 1
+    assert "Missing value" in r["err"]
+
+
+def test_set_value_and_stdin_together_is_rejected(isolated_env, mock_vault):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    r = run_cli(
+        ["add", "attribute", "MOCK_BOTH", "--value", "arg-value", "--stdin", "--config", cfg],
+        input="piped-value\n",
+    )
+    assert r["rc"] == 1
+    assert "not both" in r["err"]
+    r2 = run_cli(["get", "attribute", "MOCK_BOTH", "--config", cfg])
+    assert r2["rc"] == 1
+
+
+def test_set_attribute_stdin_strips_one_newline(isolated_env, mock_vault):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    r = run_cli(
+        ["add", "attribute", "MOCK_CRLF", "--stdin", "--config", cfg],
+        input="windows-value\r\n",
+    )
+    assert r["rc"] == 0
+    r2 = run_cli(["get", "attribute", "MOCK_CRLF", "--config", cfg])
+    assert r2["out"].strip() == "windows-value"
+
+
+def test_set_attribute_stdin_keeps_multiline_value(isolated_env, mock_vault):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    pem = "-----BEGIN-----\nMOCK\n-----END-----\n"
+    r = run_cli(
+        ["add", "attribute", "MOCK_PEM", "--stdin", "--config", cfg],
+        input=pem,
+    )
+    assert r["rc"] == 0
+    r2 = run_cli(["get", "attribute", "MOCK_PEM", "--config", cfg])
+    assert r2["out"] == pem
+
+
+def test_set_attribute_empty_stdin_saves_nothing(isolated_env, mock_vault):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    r = run_cli(
+        ["add", "attribute", "MOCK_EMPTY_STDIN", "--stdin", "--config", cfg],
+        input="\n",
+    )
+    assert r["rc"] == 1
+    assert "Empty value" in r["err"]
+    r2 = run_cli(["get", "attribute", "MOCK_EMPTY_STDIN", "--config", cfg])
+    assert r2["rc"] == 1
+
+
+def test_set_attribute_explicit_empty_value_is_allowed(isolated_env, mock_vault):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    r = run_cli(["add", "attribute", "MOCK_EXPLICIT_EMPTY", "--value", "", "--config", cfg])
+    assert r["rc"] == 0
+    # pykeepass reads an empty property back as None, so check via `env`,
+    # which normalizes with `value or ""`.
+    r2 = run_cli(["env", "--config", cfg])
+    assert "MOCK_EXPLICIT_EMPTY=" in r2["out"]
+
+
+def test_set_prompt_abort_saves_nothing(isolated_env, mock_vault, monkeypatch):
+    cfg = str(mock_vault["home"] / "cfg.json")
+
+    def raise_eof(prompt=""):
+        raise EOFError
+
+    monkeypatch.setattr(cli.getpass, "getpass", raise_eof)
+    r = run_cli(["add", "attribute", "MOCK_ABORT", "--config", cfg], stdin_tty=True)
+    assert r["rc"] == 1
+    assert "Aborted" in r["err"]
+    assert "Traceback" not in r["err"]
+    r2 = run_cli(["get", "attribute", "MOCK_ABORT", "--config", cfg])
+    assert r2["rc"] == 1
+
+
+def test_set_password_prompt_mismatch_saves_nothing(
+    isolated_env, mock_vault, monkeypatch
+):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    answers = iter(["one", "two"])
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": next(answers))
+    r = run_cli(["add", "password", "--config", cfg], stdin_tty=True)
+    assert r["rc"] == 1
+    r2 = run_cli(["get", "password", "--config", cfg])
+    assert r2["out"].strip() == "placeholder"
+
+
+def test_python_m_entrypoint_runs(isolated_env):
+    import subprocess
+
+    r = subprocess.run(
+        [sys.executable, "-m", "kpin", "--version"],
+        capture_output=True,
+        text=True,
+        cwd=str(Path(__file__).resolve().parent.parent),
+    )
+    assert r.returncode == 0
+    assert "kpin " in r.stdout
 
 
 def test_get_password_default_entry(isolated_env, mock_vault):
@@ -41,7 +209,7 @@ def test_get_password_default_entry(isolated_env, mock_vault):
 
 def test_set_password(isolated_env, mock_vault):
     cfg = str(mock_vault["home"] / "cfg.json")
-    r = run_cli(["set", "password", "s3cret", "--config", cfg])
+    r = run_cli(["add", "password", "--value", "s3cret", "--config", cfg])
     assert r["rc"] == 0
     r2 = run_cli(["get", "password", "--config", cfg])
     assert r2["out"].strip() == "s3cret"
@@ -95,7 +263,6 @@ def test_get_attachment_to_output_dir_keeps_name(isolated_env, mock_vault):
         [
             "get",
             "attachment",
-            "--name",
             mock_vault["att_name"],
             "--output",
             str(out_dir),
@@ -117,7 +284,6 @@ def test_get_attachment_output_exact_path_0600(isolated_env, mock_vault):
         [
             "get",
             "attachment",
-            "--name",
             mock_vault["att_name"],
             "--output",
             exact,
@@ -130,16 +296,16 @@ def test_get_attachment_output_exact_path_0600(isolated_env, mock_vault):
     assert (Path(exact).stat().st_mode & 0o777) == 0o600
 
 
-def test_get_attachment_listing_removed(isolated_env, mock_vault):
+def test_get_attachment_without_name_is_usage_error(isolated_env, mock_vault):
     cfg = str(mock_vault["home"] / "cfg.json")
     r = run_cli(["get", "attachment", "--config", cfg])
     assert r["rc"] == 2
-    assert "--name" in r["err"]
+    assert "name" in r["err"]
 
 
 def test_get_attachment_missing_name(isolated_env, mock_vault):
     cfg = str(mock_vault["home"] / "cfg.json")
-    r = run_cli(["get", "attachment", "--name", "nope.pem", "--config", cfg])
+    r = run_cli(["get", "attachment", "nope.pem", "--config", cfg])
     assert r["rc"] == 1
     assert "nope.pem" in r["err"]
 
@@ -147,7 +313,7 @@ def test_get_attachment_missing_name(isolated_env, mock_vault):
 def test_get_attachment_refuses_tty_without_output(isolated_env, mock_vault):
     cfg = str(mock_vault["home"] / "cfg.json")
     r = run_cli(
-        ["get", "attachment", "--name", mock_vault["att_name"], "--config", cfg],
+        ["get", "attachment", mock_vault["att_name"], "--config", cfg],
         tty=True,
     )
     assert r["rc"] == 1
@@ -157,10 +323,10 @@ def test_get_attachment_refuses_tty_without_output(isolated_env, mock_vault):
 
 def test_entry_add(isolated_env, mock_vault):
     cfg = str(mock_vault["home"] / "cfg.json")
-    r = run_cli(["entry", "add", "API_KEY", "--config", cfg])
+    r = run_cli(["add", "entry", "API_KEY", "--config", cfg])
     assert r["rc"] == 0
     assert "API_KEY" in r["out"]
-    r2 = run_cli(["entry", "add", "AI Providers", "--config", cfg])
+    r2 = run_cli(["add", "entry", "AI Providers", "--config", cfg])
     assert r2["rc"] == 0
     r3 = run_cli(["list", "entries", "--config", cfg])
     assert r3["rc"] == 0
@@ -172,7 +338,7 @@ def test_entry_add(isolated_env, mock_vault):
 
 def test_entry_add_duplicate_rejected(isolated_env, mock_vault):
     cfg = str(mock_vault["home"] / "cfg.json")
-    r = run_cli(["entry", "add", mock_vault["entry"], "--config", cfg])
+    r = run_cli(["add", "entry", mock_vault["entry"], "--config", cfg])
     assert r["rc"] == 1
     assert "already exists" in r["err"]
 
@@ -243,7 +409,7 @@ def test_get_attribute_from_named_entry(isolated_env, mock_vault):
 def test_get_password_from_named_entry(isolated_env, mock_vault):
     cfg = str(mock_vault["home"] / "cfg.json")
     run_cli(
-        ["set", "password", "named-pw", "--entry", mock_vault["other"], "--config", cfg]
+        ["add", "password", "--value", "named-pw", "--entry", mock_vault["other"], "--config", cfg]
     )
     r = run_cli(["get", "password", "--entry", mock_vault["other"], "--config", cfg])
     assert r["rc"] == 0
@@ -254,9 +420,10 @@ def test_set_attribute_on_named_entry(isolated_env, mock_vault):
     cfg = str(mock_vault["home"] / "cfg.json")
     r = run_cli(
         [
-            "set",
+            "add",
             "attribute",
             "NEW_ATTR",
+            "--value",
             "v",
             "--entry",
             mock_vault["other"],
@@ -286,7 +453,6 @@ def test_get_attachment_to_exact_path(isolated_env, mock_vault):
         [
             "get",
             "attachment",
-            "--name",
             mock_vault["att_name"],
             "--output",
             exact,
@@ -313,7 +479,7 @@ def test_set_attachment_to_specific_entry(isolated_env, mock_vault):
         "}"
     )
 
-    r = run_cli(["set", "attachment", str(f), "--config", other_cfg])
+    r = run_cli(["add", "attachment", str(f), "--config", other_cfg])
     assert r["rc"] == 0
     assert "data.txt" in r["out"]
 

@@ -50,11 +50,15 @@ Attributes are stored on the vault's **default entry**, so you usually don't nee
 ```bash
 cd my-project
 kpin init                        # creates vault + keyfile + local .kpin pointer
-kpin set attribute API_KEY --stdin   # paste your key (avoids shell history)
+kpin add attribute API_KEY       # prompts twice, no echo (avoids shell history)
 kpin run -- node app.js          # injects API_KEY into the child env only
 ```
 
-That's it. No entry flags needed. To check what you have or reveal a value:
+That's it. No entry flags needed. If stdin is not a terminal (a script, a pipe), pass the value
+explicitly or use `--stdin` — it reads to **EOF**, so from a terminal you press **Ctrl-D**
+(Ctrl-Z, Enter on Windows) after pasting, not Enter.
+
+To check what you have or reveal a value:
 
 ```bash
 kpin env                         # list all attributes as KEY=value
@@ -68,14 +72,14 @@ kpin list attributes             # list attribute names (no values)
 When the same project needs different secret sets, create one entry per environment and switch at runtime. The example below uses prod/qa, but the pattern covers any split — staging, test configs, separate service credentials.
 
 ```bash
-kpin entry add prod
-kpin entry add qa
+kpin add entry prod
+kpin add entry qa
 
-# set the same attribute on each environment
-kpin set attribute API_KEY --stdin --entry prod
-kpin set attribute API_KEY --stdin --entry qa
-kpin set attribute DB_URL --stdin --entry prod
-kpin set attribute DB_URL --stdin --entry qa
+# write the same attribute on each environment
+kpin add attribute API_KEY --entry prod
+kpin add attribute API_KEY --entry qa
+kpin add attribute DB_URL --entry prod
+kpin add attribute DB_URL --entry qa
 
 # pick the environment at runtime — same code, different secrets
 kpin run --entry prod -- ./deploy.sh
@@ -85,12 +89,12 @@ kpin run --entry qa   -- ./deploy.sh
 Omit `--entry` and commands target the **default** entry. Everything works per entry — attributes, passwords, and attachments:
 
 ```bash
-kpin entry add "AI Providers"
-kpin set attribute openai_token --stdin --entry "AI Providers"
+kpin add entry "AI Providers"
+kpin add attribute openai_token --entry "AI Providers"
 kpin get attribute openai_token --entry "AI Providers"
 
-kpin entry add "API Keys"
-kpin set password --stdin --entry "API Keys"   # set the password field
+kpin add entry "API Keys"
+kpin add password --entry "API Keys"   # prompts for the password field
 kpin get password --entry "API Keys"
 kpin get password                            # no --entry = default entry
 ```
@@ -100,9 +104,9 @@ kpin get password                            # no --entry = default entry
 Some secrets aren't strings — they're files that have to exist on disk. Attachments are referenced by their exact stored filename:
 
 ```bash
-kpin set attachment server.pem --entry "AI Providers"
-kpin list attachments --entry "AI Providers"         # list attachment names
-kpin get attachment --name server.pem --output ./certs   # extract, keeps the name
+kpin add attachment server.pem --entry "AI Providers"
+kpin list attachments --entry "AI Providers"          # list attachment names
+kpin get attachment server.pem --output ./certs       # extract, keeps the name
 kpin run --name server.pem --entry "AI Providers" -- ./start.sh   # temp file as $KPIN_FILE, auto-cleanup
 ```
 
@@ -123,21 +127,38 @@ Each attachment is materialized to its own temp file (`0600`) and its path is se
 
 Every secret access is explicit about **type**, **entry**, and (for attachments) **which file + where it lands**. `--entry NAME` selects an entry by title; omitted → the default entry.
 
+Every secret command is `<verb> <noun>` — `add`, `get`, `list`, `rm`, `mv` over `entry`, `attribute`, `attachment`, `password`:
+
+```text
+kpin add attribute API_KEY          # write or replace (prompts, no echo)
+kpin add entry npm-nairraf          # create an entry
+kpin get attribute API_KEY          # reveal one value (human only)
+kpin list attributes                # names only, never values
+kpin rm attribute API_KEY           # remove one exact thing
+kpin mv entry OLD NEW               # rename
+```
+
+`add` on an attribute, password or attachment **replaces** what is there and says which it did: `Added`, `Replaced`, or `Unchanged`. There is no overwrite confirmation — rotation is the normal path, and a prompt on the normal path only teaches people to hit `y`. Removing an entry sends it to the **KeePassXC Recycle Bin** (`rm entry TITLE --purge` deletes for good).
+
+A value comes from `--value`, from `--stdin`, or — when stdin is a terminal and neither is given — from an echo-free prompt asked twice, which saves nothing if the two entries disagree. `--value` and `--stdin` together is an error, and values are never positional (so a stray argument is a usage error, not a silently stored secret). Use `--stdin` in scripts and pipes (`printf %s "$S" | kpin add attribute TOKEN --stdin`); it reads to EOF and says so when stdin is a terminal. Empty input on the `--stdin` or prompt path is refused, so a stray Enter cannot blank a working secret. Aliases: `ls`, `remove`/`del`, `rename`, `attr`, `attach`, `pw`.
+
 | Command | Description |
 |---|---|
 | `kpin init [--project NAME]` | Create a project vault (keyfile-only) + local `.kpin` |
 | `kpin config [KEY [VALUE]]` / `--unset` / `show` / `--local` | Manage settings: global (`vault_dir`, `key_dir`, `clean_env_extra`) or per-project (`--local clean_env_extra`) |
 | `kpin status` | Show the active vault |
-| `kpin entry add TITLE` | Create a new entry |
-| `kpin list entries` | List entry titles |
-| `kpin list attributes [--entry NAME]` | List attribute names (no values) |
-| `kpin list attachments [--entry NAME]` | List attachment filenames |
-| `kpin set password [VALUE\|--stdin] [--entry NAME]` | Set an entry's password field |
-| `kpin set attribute KEY [VALUE\|--stdin] [--entry NAME]` | Set an attribute (custom property) |
-| `kpin set attachment FILE [--entry NAME]` | Attach a binary file (stored under its filename) |
+| `kpin add entry TITLE` | Create a new entry (refuses duplicates) |
+| `kpin add attribute KEY [--value V\|--stdin] [--entry NAME]` | Write or replace an attribute (custom property) |
+| `kpin add password [--value V\|--stdin] [--entry NAME]` | Write or replace the entry's password field |
+| `kpin add attachment [PATH] [--as NAME] [--entry NAME]` | Attach a file; `--as` sets the stored name |
+| `kpin list [entries\|attributes\|attachments] [--entry NAME]` | List names only (bare `list` = entries) |
 | `kpin get password [--entry NAME]` | Reveal an entry's password |
 | `kpin get attribute KEY [--entry NAME]` | Reveal an attribute value |
-| `kpin get attachment --name FILE [--output DIR\|PATH]` | Extract an attachment to a dir (keeps stored name) or exact path |
+| `kpin get attachment NAME [--output DIR\|PATH] [--entry NAME]` | Extract an attachment |
+| `kpin rm entry TITLE [--purge] [--force]` | Send an entry to the Recycle Bin; `--purge` deletes for good |
+| `kpin rm attribute KEY [--entry NAME]` | Remove an attribute |
+| `kpin rm attachment NAME [--entry NAME]` | Remove an attachment |
+| `kpin mv entry\|attribute\|attachment OLD NEW [--force] [--entry NAME]` | Rename (`--force` only for the configured entry) |
 | `kpin env [--entry NAME]` | Print all attributes as `KEY=value` |
 | `kpin run [--clean-env] [--entry NAME] [--name FILE] [--attach NAME:VAR] [--output DIR\|PATH] [--keep] [--password] [--] CMD...` | Inject attributes into CMD's env; `--name` also materializes that attachment as `$KPIN_FILE` (auto-deleted unless `--keep`); `--attach NAME:VAR` (repeatable) materializes each attachment and exposes its path as `$VAR`; `--password` also injects the entry password as `$KPIN_PASSWORD`; `--clean-env` starts the child from a minimal env instead of inheriting |
 | `kpin validate [KEY...] [--entry NAME]` | Check required attributes are present |
@@ -150,8 +171,10 @@ Every secret access is explicit about **type**, **entry**, and (for attachments)
 
 1. `--config <path>` flag
 2. `$KPIN_CONFIG` env var
-3. `.kpin` file found by walking up from the current directory
-4. `~/.config/kpin/projects.json` keyed by project name (`--project NAME`)
+3. `--project NAME` flag → `~/.config/kpin/projects.json`
+4. `.kpin` file found by walking up from the current directory
+
+Explicit flags outrank implicit discovery: `--project` wins over a `.kpin` in the current tree, so a destructive `rm` can never hit a vault you did not name.
 
 The `.kpin` file is a machine-local pointer (paths only, no secrets) and should be gitignored:
 
@@ -164,7 +187,7 @@ The `.kpin` file is a machine-local pointer (paths only, no secrets) and should 
 }
 ```
 
-Use `--project NAME` from anywhere (falls back to the registry).
+Use `--project NAME` from anywhere; it takes precedence over a nearby `.kpin`.
 
 ## Settings
 
@@ -221,15 +244,15 @@ The effective allowlist is the union of the built-in list, the global setting, t
 
 Each check prints `OK`/`WARN`/`FAIL`. Git checks are skipped in non-git directories (`SKIP: not a git repo`, hidden with `--silent`). Exit code is `1` if anything `FAIL`s — handy for CI or a pre-commit hook.
 
-**`kpin scan history`** checks your shell history for `kpin set` commands that put the secret value on the command line (the thing `--stdin` exists to avoid), and reports them **redacted** — it never echoes the value:
+**`kpin scan history`** checks your shell history for `kpin add` (and legacy `kpin set`) commands that put the secret value on the command line (the thing the prompt and `--stdin` exist to avoid), and reports them **redacted** — it never echoes the value:
 
 ```bash
 $ kpin scan history
-WARN /home/ian/.bash_history: kpin set attribute API_KEY ***
-WARN /home/ian/.zsh_history: kpin set password ***
+WARN /home/ian/.bash_history: kpin add attribute API_KEY ***
+WARN /home/ian/.zsh_history: kpin set password ***        # pre-v9 line, still caught
 ```
 
-Bash, zsh (extended format), and fish histories are checked; `--shell bash|zsh|fish` restricts to one. `kpin set ... --stdin` and all `kpin run` invocations are safe by construction and not flagged. Agent session context is deliberately out of scope — kpin prevents leaks there at the source.
+Bash, zsh (extended format), and fish histories are checked; `--shell bash|zsh|fish` restricts to one. History is immutable, so both `add` and the old `set` spelling are matched. The prompting form (`kpin add attribute API_KEY`), `--stdin`, `add entry`, `add attachment`, and all `kpin run` invocations are safe by construction and not flagged — flags such as `--entry` are never mistaken for values. Agent session context is deliberately out of scope — kpin prevents leaks there at the source.
 
 ## Security notes
 

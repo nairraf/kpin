@@ -10,13 +10,14 @@ Requires: Python 3.9+, pykeepass, keepassxc-cli (optional, for init).
 Config resolution order:
   1. --config <path>
   2. $KPIN_CONFIG
-  3. `.kpin` file found by walking up from CWD
-  4. ~/.config/kpin/projects.json keyed by project name
+  3. --project NAME (registry)
+  4. `.kpin` file found by walking up from CWD
 """
 
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import re
@@ -59,6 +60,47 @@ CLEAN_ENV_TOOLCHAIN = (
 
 class KpinError(RuntimeError):
     pass
+
+
+class _StrictParser(argparse.ArgumentParser):
+    """ArgumentParser that refuses abbreviated long options.
+
+    argparse abbreviates long options by default, so `--std` silently became
+    `--stdin`. That flips a "missing value" error into "block on stdin until
+    EOF", which reads as a hang. For a secrets tool, a flag must mean exactly
+    what it says.
+    """
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(**kwargs)
+
+    def error(self, message):
+        """Turn a rejected top-level verb into a redirect, never echoing args."""
+        if self.prog == "kpin":
+            match = re.search(r"invalid choice: '([^']+)'", message)
+            if match:
+                hint = _COMMAND_HINTS.get(match.group(1))
+                if hint:
+                    self.exit(2, f"{self.prog}: error: {hint}\n")
+            if message.startswith("unrecognized arguments:"):
+                # A stray non-flag token may be a secret the user meant as a
+                # value: redact it before it reaches stderr or a log.
+                extras = message.split(":", 1)[1].split()
+                shown = " ".join(
+                    token if token.startswith("-") else "***" for token in extras
+                )
+                # argparse cannot resume positionals after a flag, and values
+                # are not positional at all. Teach the two rules.
+                self.exit(
+                    2,
+                    f"{self.prog}: error: unrecognized arguments: {shown}\n"
+                    "hint: put positional arguments before the flags "
+                    "(kpin mv entry OLD NEW --force).\n"
+                    "      Values are not positional: use --value, --stdin, or omit "
+                    "it to be prompted.\n",
+                )
+        super().error(message)
 
 
 @dataclass(frozen=True)
@@ -179,16 +221,18 @@ def resolve_config(project: str | None, config_path: str | None) -> ProjectConfi
     if os.environ.get("KPIN_CONFIG"):
         return resolve_config(None, os.environ["KPIN_CONFIG"])
 
+    # Explicit flag before implicit discovery: a .kpin in the CWD must never
+    # silently outrank --project, or `rm` could hit the wrong vault.
+    if project:
+        reg = _registry()
+        if project in reg:
+            return _build(project, reg[project])
+        raise KpinError(f"Project '{project}' not in registry {registry_file()}")
+
     local = _find_local_file()
     if local:
         data = json.loads(local.read_text(encoding="utf-8"))
         return _build(data.get("name", local.parent.name), data)
-
-    reg = _registry()
-    if project:
-        if project in reg:
-            return _build(project, reg[project])
-        raise KpinError(f"Project '{project}' not in registry {registry_file()}")
 
     raise KpinError(
         "No vault configured. Run 'kpin init' in this directory or provide --project."
@@ -238,12 +282,93 @@ def _open(config: ProjectConfig):
     return PyKeePass(str(config.db), keyfile=str(config.keyfile))
 
 
+def _recycle_bin_uuid(kp):
+    group = kp.recyclebin_group
+    return group.uuid if group is not None else None
+
+
+def _is_trashed(kp, entry) -> bool:
+    """True when the entry sits inside the KDBX Recycle Bin subtree.
+
+    pykeepass returns trashed entries from both `kp.entries` and
+    `find_entries()`, so every kpin lookup has to filter them out or `rm`
+    would be cosmetic.
+    """
+    bin_uuid = _recycle_bin_uuid(kp)
+    if bin_uuid is None:
+        return False
+    group = entry.parentgroup
+    while group is not None:
+        if group.uuid == bin_uuid:
+            return True
+        group = group.parentgroup
+    return False
+
+
+def _titled(kp, title: str, *, live: bool) -> list:
+    return [
+        entry
+        for entry in kp.find_entries(title=title, first=False)
+        if _is_trashed(kp, entry) != live
+    ]
+
+
+def _one(likewise: list, title: str, state: str = "live"):
+    if len(likewise) > 1:
+        raise KpinError(
+            f"{len(likewise)} {state} entries are titled '{title}'. kpin addresses "
+            f"entries by title, so rename the duplicates in KeePassXC first."
+        )
+    return likewise[0]
+
+
 def _entry(kp, config: ProjectConfig, entry_name: str | None = None):
-    title = entry_name or config.entry
-    entry = kp.find_entries(title=title, first=True)
-    if entry is None:
+    if entry_name is not None and not entry_name.strip():
+        raise KpinError("Empty entry name: --entry needs a title")
+    title = config.entry if entry_name is None else entry_name
+    live = _titled(kp, title, live=True)
+    if not live:
+        if _titled(kp, title, live=False):
+            raise KpinError(
+                f"Entry '{title}' is in the KeePassXC Recycle Bin. Restore it in "
+                f"KeePassXC, or create a new one: kpin add entry {title}"
+            )
         raise KpinError(f"Entry '{title}' not found in {config.db}")
-    return entry
+    return _one(live, title)
+
+
+def _safe_attachment_name(name: str) -> str:
+    """Stored names are joined to --output DIR, so they must be plain basenames."""
+    bad = (
+        not name
+        or name in (".", "..")
+        or name.startswith("~")
+        or "/" in name
+        or "\\" in name
+        or any(ord(char) < 32 for char in name)
+    )
+    if bad:
+        raise KpinError(
+            f"Unsafe attachment name {name!r}: use a plain filename with no "
+            f"path separators"
+        )
+    return name
+
+
+def _attachment(entry, name: str):
+    _safe_attachment_name(name)
+    matches = [a for a in entry.attachments if a.filename == name]
+    if not matches:
+        have = ", ".join(a.filename for a in entry.attachments) or "none"
+        raise KpinError(
+            f"Attachment '{name}' not found on entry '{entry.title}' (have: {have})"
+        )
+    if len(matches) > 1:
+        raise KpinError(
+            f"{len(matches)} attachments on '{entry.title}' are named '{name}'. "
+            f"Remove the duplicate in KeePassXC first."
+        )
+    return matches[0]
 
 
 # ---------------------------------------------------------------------------
@@ -297,7 +422,7 @@ def cmd_init(args) -> int:
 
     kp = create_database(str(db), keyfile=str(keyfile))
     kp.database_name = name
-    kp.add_entry(kp.root_group, data["entry"], username="kpin", password="placeholder")
+    kp.add_entry(kp.root_group, data["entry"], username="", password="")
     kp.save()
 
     reg[name] = data
@@ -314,71 +439,188 @@ def cmd_init(args) -> int:
     return 0
 
 
-def _value_from_stdin(args) -> str | None:
-    if getattr(args, "stdin", False):
-        return sys.stdin.read().rstrip("\n")
-    return getattr(args, "value", None)
+_EMPTY_VALUE = "Empty value; nothing saved"
 
 
-def cmd_set(args) -> int:
+def _stdin_is_tty() -> bool:
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except (ValueError, OSError):
+        return False
+
+
+def _encodable(text: str) -> str:
+    """Reject text KDBX/lxml cannot store (lone surrogates from bad stdin)."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise KpinError("Value is not valid UTF-8; nothing saved") from None
+    return text
+
+
+def _strip_one_eol(text: str) -> str:
+    """Drop one trailing line terminator (the shell's Enter); keep the rest.
+
+    Multi-line secrets (PEM blocks) must survive intact, and a Windows CRLF
+    must not leave a stray ``\\r`` in the stored value.
+    """
+    if text.endswith("\r\n"):
+        return text[:-2]
+    if text.endswith("\n"):
+        return text[:-1]
+    return text
+
+
+def _prompt_secret(label: str) -> str:
+    """Prompt twice with echo off, so a typo cannot silently set a bad secret."""
+    try:
+        first = getpass.getpass(f"{label}: ")
+        second = getpass.getpass(f"Repeat {label}: ")
+    except (EOFError, KeyboardInterrupt):
+        raise KpinError("Aborted; nothing saved") from None
+    if first != second:
+        raise KpinError("Values did not match; nothing saved")
+    if not first:
+        raise KpinError(_EMPTY_VALUE)
+    return first
+
+
+def _resolve_value(args, label: str) -> str:
+    """Return the secret to store, or raise.
+
+    Order: --value, then --stdin, then an interactive prompt. `--stdin` reads until EOF, which is not obvious when stdin is a
+    terminal, so say so instead of appearing to hang. Empty input is refused
+    on the stdin and prompt paths: a stray Enter or Ctrl-D must not overwrite
+    a working secret. An explicit empty argument still works.
+    """
+    value = getattr(args, "value", None)
+    use_stdin = getattr(args, "stdin", False)
+    if value is not None and use_stdin:
+        raise KpinError("Give either --value or --stdin, not both")
+    if value is not None:
+        return _encodable(value)
+
+    if use_stdin:
+        if sys.stdin is None:
+            raise KpinError("No stdin to read from; nothing saved")
+        if _stdin_is_tty():
+            print(
+                "Reading value from stdin — paste it, then press Ctrl-D "
+                "(Ctrl-Z, Enter on Windows).",
+                file=sys.stderr,
+            )
+        try:
+            data = sys.stdin.read()
+        except UnicodeDecodeError:
+            raise KpinError("stdin was not valid UTF-8; nothing saved") from None
+        except (KeyboardInterrupt, ValueError, OSError):
+            raise KpinError("Could not read stdin; nothing saved") from None
+        text = _strip_one_eol(_encodable(data))
+        if not text:
+            raise KpinError(_EMPTY_VALUE)
+        return text
+
+    if _stdin_is_tty():
+        return _encodable(_prompt_secret(label))
+
+    raise KpinError(
+        "Missing value (use --value, --stdin, or run interactively)"
+    )
+
+
+def _prompt_path() -> str:
+    try:
+        raw = input("Path to attach: ")
+    except (EOFError, KeyboardInterrupt):
+        raise KpinError("Aborted; nothing saved") from None
+    raw = raw.strip()
+    if not raw:
+        raise KpinError("No path given; nothing saved")
+    return raw
+
+
+def cmd_add(args) -> int:
     config = resolve_config(args.project, args.config)
     _require(config)
     kp = _open(config)
+
+    if args.kind == "entry":
+        title = args.title
+        if _titled(kp, title, live=True):
+            print(
+                f"Entry '{title}' already exists. Add secrets with: "
+                f"kpin add attribute KEY --entry {title}",
+                file=sys.stderr,
+            )
+            return 1
+        kp.add_entry(kp.root_group, title, username="", password="")
+        kp.save()
+        print(f"Created entry '{title}'")
+        return 0
+
     entry = _entry(kp, config, args.entry)
 
     if args.kind == "password":
-        value = _value_from_stdin(args)
-        if value is None:
-            print("Missing value (use --stdin or a value argument)", file=sys.stderr)
-            return 1
+        value = _resolve_value(args, "New password")
+        if (entry.password or "") == value:
+            print(f"Password unchanged on '{entry.title}'")
+            return 0
         entry.password = value
         kp.save()
         print(f"Set password on '{entry.title}'")
         return 0
 
     if args.kind == "attribute":
-        value = _value_from_stdin(args)
-        if value is None:
-            print("Missing value (use --stdin or a value argument)", file=sys.stderr)
-            return 1
+        value = _resolve_value(args, f"Value for {args.key}")
+        existed = args.key in entry.custom_properties
+        if existed and (entry.get_custom_property(args.key) or "") == value:
+            print(f"Unchanged {args.key} on '{entry.title}'")
+            return 0
         entry.set_custom_property(args.key, value)
         kp.save()
-        print(f"Set {args.key} on '{entry.title}'")
+        print(f"{'Replaced' if existed else 'Added'} {args.key} on '{entry.title}'")
         return 0
 
     if args.kind == "attachment":
-        path = Path(args.file).expanduser()
+        path_str = args.path
+        if path_str is not None and not path_str.strip():
+            path_str = None
+        if path_str is None:
+            if not _stdin_is_tty():
+                raise KpinError(
+                    "Missing PATH (pass it as an argument; prompting needs a terminal)"
+                )
+            path_str = _prompt_path()
+        path = Path(path_str).expanduser()
         if not path.is_file():
             raise KpinError(f"File not found: {path}")
-        binary_id = kp.add_binary(path.read_bytes())
-        entry.add_attachment(binary_id, path.name)
+        name = _safe_attachment_name(
+            path.name if args.as_name is None else args.as_name
+        )
+        data = path.read_bytes()
+        existing = [a for a in entry.attachments if a.filename == name]
+        if len(existing) > 1:
+            raise KpinError(
+                f"{len(existing)} attachments on '{entry.title}' are named '{name}'. "
+                f"Remove the duplicate in KeePassXC first."
+            )
+        if existing:
+            if existing[0].binary == data:
+                print(f"Unchanged attachment {name} on '{entry.title}'")
+                return 0
+            existing[0].delete()
+            binary_id = kp.add_binary(data)
+            entry.add_attachment(binary_id, name)
+            kp.save()
+            print(f"Replaced attachment {name} on '{entry.title}'")
+            return 0
+        binary_id = kp.add_binary(data)
+        entry.add_attachment(binary_id, name)
         kp.save()
-        print(f"Attached {path.name} to '{entry.title}'")
+        print(f"Attached {name} to '{entry.title}'")
         return 0
 
-    print(f"Unknown set kind: {args.kind}", file=sys.stderr)
-    return 1
-
-
-def _get_attribute(config: ProjectConfig, key: str, entry_name: str | None) -> str:
-    kp = _open(config)
-    entry = _entry(kp, config, entry_name)
-    value = entry.get_custom_property(key)
-    if value is None:
-        raise KpinError(f"Attribute '{key}' not found on entry '{entry.title}'")
-    return value
-
-
-def _attachment(config: ProjectConfig, name: str, entry_name: str | None):
-    kp = _open(config)
-    entry = _entry(kp, config, entry_name)
-    for attachment in entry.attachments:
-        if attachment.filename == name:
-            return attachment
-    raise KpinError(
-        f"Attachment '{name}' not found on entry '{entry.title}'"
-        f" (have: {', '.join(a.filename for a in entry.attachments) or 'none'})"
-    )
+    raise KpinError(f"Unknown add target: {args.kind}")
 
 
 def _output_path(output: str, filename: str) -> Path:
@@ -388,7 +630,7 @@ def _output_path(output: str, filename: str) -> Path:
         or str(out).endswith(os.sep)
         or (out.suffix == "" and not out.exists())
     ):
-        out = out / filename
+        out = out / _safe_attachment_name(filename)
     out.parent.mkdir(parents=True, exist_ok=True)
     return out
 
@@ -396,19 +638,23 @@ def _output_path(output: str, filename: str) -> Path:
 def cmd_get(args) -> int:
     config = resolve_config(args.project, args.config)
     _require(config)
+    kp = _open(config)
+    entry = _entry(kp, config, args.entry)
 
     if args.kind == "password":
-        kp = _open(config)
-        entry = _entry(kp, config, args.entry)
-        print(entry.password)
+        print(entry.password or "")
         return 0
 
     if args.kind == "attribute":
-        print(_get_attribute(config, args.key, args.entry))
+        if args.key not in entry.custom_properties:
+            raise KpinError(
+                f"Attribute '{args.key}' not found on entry '{entry.title}'"
+            )
+        print(entry.get_custom_property(args.key) or "")
         return 0
 
     if args.kind == "attachment":
-        attachment = _attachment(config, args.name, args.entry)
+        attachment = _attachment(entry, args.name)
         data = attachment.binary
         if not args.output:
             if sys.stdout.isatty():
@@ -424,8 +670,7 @@ def cmd_get(args) -> int:
         print(out)
         return 0
 
-    print(f"Unknown get kind: {args.kind}", file=sys.stderr)
-    return 1
+    raise KpinError(f"Unknown get target: {args.kind}")
 
 
 def cmd_env(args) -> int:
@@ -534,7 +779,7 @@ def cmd_run(args) -> int:
     temp_paths: list[str] = []
     try:
         if args.name:
-            attachment = _attachment(config, args.name, args.entry)
+            attachment = _attachment(entry, args.name)
             if args.output:
                 out = _output_path(args.output, attachment.filename)
                 out.write_bytes(attachment.binary)
@@ -545,7 +790,7 @@ def cmd_run(args) -> int:
                 temp_paths.append(path)
             env["KPIN_FILE"] = path
         for name, var in attaches:
-            attachment = _attachment(config, name, args.entry)
+            attachment = _attachment(entry, name)
             path = _materialize(attachment)
             temp_paths.append(path)
             env[var] = path
@@ -713,24 +958,87 @@ def _read_history(path: Path, fmt: str) -> list[str]:
     return lines
 
 
+_SET_VALUE_FLAGS = ("--entry", "--config", "--project", "--as", "--value")
+_SCAN_NOUNS = {
+    "attr": "attribute",
+    "attribute": "attribute",
+    "pw": "password",
+    "password": "password",
+}
+
+
+def _command_segments(line: str) -> list[str]:
+    """Split a shell history line into simple commands.
+
+    A leak can hide behind `cd x && kpin add …` or `sudo kpin …`, so scan
+    segments rather than requiring the line to start with `kpin`.
+    """
+    import re
+
+    segments = re.split(r"&&|\|\||[;|]", line)
+    cleaned = []
+    for segment in segments:
+        segment = segment.strip()
+        if segment.startswith("sudo "):
+            segment = segment[len("sudo ") :].lstrip()
+        cleaned.append(segment)
+    return cleaned
+
+
+def _set_positionals(rest: str) -> list[str]:
+    """Positional arguments of a `kpin add|set …` command line.
+
+    Flags and their arguments are never secrets, so the prompting form
+    `kpin add attribute KEY [--entry NAME]` and the `--stdin` form must not be
+    reported as leaks.
+    """
+    tokens = rest.split()
+    positionals = []
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token == "--":
+            positionals.extend(tokens[i + 1 :])
+            break
+        if token.startswith("-"):
+            i += 2 if token in _SET_VALUE_FLAGS else 1
+            continue
+        positionals.append(token)
+        i += 1
+    return positionals
+
+
 def _redact_kpin_history(lines: list[str]) -> tuple[int, list[str]]:
     import re
 
     hits = 0
     reports = []
     for line in lines:
-        stripped = line.strip()
-        if not stripped.startswith("kpin"):
-            continue
-        if "--stdin" in stripped:
-            continue
-        m = re.match(r"kpin\s+set\s+(attribute|password)\s+(\S+)\s+(.+)", stripped)
-        if not m:
-            m = re.match(r"kpin\s+set\s+(attribute|password)\s+(\S+)=(.+)", stripped)
-        if m:
+        for segment in _command_segments(line):
+            match = re.match(r"kpin\s+(?:add|set)\s+(\S+)(.*)", segment)
+            if not match:
+                continue
+            noun_token, rest = match.groups()
+            noun = _SCAN_NOUNS.get(noun_token)
+            if noun is None:
+                continue
+            positionals = _set_positionals(rest)
+            inline = any(
+                token == "--value" or token.startswith("--value=")
+                for token in rest.split()
+            )
+            if not positionals and not inline:
+                continue
+            if noun == "attribute":
+                if positionals and not inline:
+                    if len(positionals) < 2 and "=" not in positionals[0]:
+                        continue
+                key = positionals[0].split("=", 1)[0] if positionals else ""
+            else:
+                key = ""
             hits += 1
-            kind, key, _value = m.groups()
-            reports.append(f"kpin set {kind} {key} ***")
+            verb = segment.split()[1]
+            reports.append(f"kpin {verb} {noun}" + (f" {key}" if key else "") + " ***")
     return hits, reports
 
 
@@ -751,49 +1059,174 @@ def cmd_scan_history(args) -> int:
     return fail
 
 
+_LIST_KINDS = {
+    "entry": "entries",
+    "entries": "entries",
+    "attr": "attributes",
+    "attribute": "attributes",
+    "attributes": "attributes",
+    "attach": "attachments",
+    "attachment": "attachments",
+    "attachments": "attachments",
+}
+
+
 def cmd_list(args) -> int:
     config = resolve_config(args.project, args.config)
     _require(config)
     kp = _open(config)
+    kind = _LIST_KINDS[args.kind or "entries"]
 
-    if args.kind == "entries":
+    if kind == "entries":
         for entry in kp.entries:
-            print(entry.title)
+            if not _is_trashed(kp, entry):
+                print(entry.title)
         return 0
 
     entry = _entry(kp, config, args.entry)
 
-    if args.kind == "attributes":
+    if kind == "attributes":
         for prop in entry.custom_properties:
             print(prop)
         return 0
 
-    if args.kind == "attachments":
+    if kind == "attachments":
         for attachment in entry.attachments:
             print(attachment.filename)
         return 0
 
-    print(f"Unknown list kind: {args.kind}", file=sys.stderr)
-    return 1
+    raise KpinError(f"Unknown list target: {kind}")
 
 
-def cmd_entry(args) -> int:
+def cmd_rm(args) -> int:
     config = resolve_config(args.project, args.config)
     _require(config)
     kp = _open(config)
 
-    if args.kind == "add":
+    if args.kind == "entry":
         title = args.title
-        if kp.find_entries(title=title, first=True) is not None:
-            print(f"Entry '{title}' already exists", file=sys.stderr)
-            return 1
-        kp.add_entry(kp.root_group, title, username="", password="")
+        live = _titled(kp, title, live=True)
+        if live:
+            entry = _one(live, title)
+        else:
+            trashed = _titled(kp, title, live=False)
+            if not trashed:
+                raise KpinError(f"Entry '{title}' not found in {config.db}")
+            if not args.purge:
+                raise KpinError(
+                    f"Entry '{title}' is already in the Recycle Bin. "
+                    f"Use --purge to delete it permanently."
+                )
+            entry = _one(trashed, title, state="trashed")
+        if title == config.entry and not args.force:
+            raise KpinError(
+                f"Refusing to remove the configured entry '{title}': "
+                f".kpin/the registry points at it and every later command would "
+                f"fail. Pass --force if you mean it."
+            )
+        if args.purge:
+            kp.delete_entry(entry)
+            kp.save()
+            print(f"Purged entry '{title}'")
+            return 0
+        kp.trash_entry(entry)
         kp.save()
-        print(f"Created entry '{title}'")
+        print(f"Moved entry '{title}' to the Recycle Bin")
         return 0
 
-    print(f"Unknown entry kind: {args.kind}", file=sys.stderr)
-    return 1
+    entry = _entry(kp, config, args.entry)
+
+    if args.kind == "password":
+        raise KpinError(
+            "A password cannot be removed; a KeePass entry always has the field. "
+            'Blank it with: kpin add password ""'
+        )
+
+    if args.kind == "attribute":
+        if args.key not in entry.custom_properties:
+            raise KpinError(
+                f"Attribute '{args.key}' not found on entry '{entry.title}'"
+            )
+        entry.delete_custom_property(args.key)
+        kp.save()
+        print(f"Removed {args.key} from '{entry.title}'")
+        return 0
+
+    if args.kind == "attachment":
+        attachment = _attachment(entry, args.name)
+        attachment.delete()
+        kp.save()
+        print(f"Removed attachment {args.name} from '{entry.title}'")
+        return 0
+
+    raise KpinError(f"Unknown rm target: {args.kind}")
+
+
+def cmd_mv(args) -> int:
+    config = resolve_config(args.project, args.config)
+    _require(config)
+    kp = _open(config)
+
+    if args.kind == "entry":
+        entry = _entry(kp, config, args.old)
+        new = args.new
+        if new == entry.title:
+            print(f"Unchanged entry '{new}'")
+            return 0
+        if _titled(kp, new, live=True):
+            raise KpinError(f"An entry titled '{new}' already exists")
+        if entry.title == config.entry and not args.force:
+            raise KpinError(
+                f"Refusing to rename the configured entry '{entry.title}': "
+                f".kpin/the registry would point at a missing entry. Pass --force "
+                f"if you mean it, then update that file."
+            )
+        old = entry.title
+        entry.title = new
+        kp.save()
+        print(f"Renamed entry '{old}' to '{new}'")
+        return 0
+
+    entry = _entry(kp, config, args.entry)
+
+    if args.kind == "password":
+        raise KpinError("A password has no name to rename")
+
+    if args.kind == "attribute":
+        if args.old not in entry.custom_properties:
+            raise KpinError(
+                f"Attribute '{args.old}' not found on entry '{entry.title}'"
+            )
+        if args.old == args.new:
+            print(f"Unchanged {args.new} on '{entry.title}'")
+            return 0
+        if args.new in entry.custom_properties:
+            raise KpinError(
+                f"Attribute '{args.new}' already exists on entry '{entry.title}'"
+            )
+        value = entry.get_custom_property(args.old) or ""
+        entry.set_custom_property(args.new, value)
+        entry.delete_custom_property(args.old)
+        kp.save()
+        print(f"Renamed {args.old} to {args.new} on '{entry.title}'")
+        return 0
+
+    if args.kind == "attachment":
+        attachment = _attachment(entry, args.old)
+        new = _safe_attachment_name(args.new)
+        if args.old == new:
+            print(f"Unchanged attachment {new} on '{entry.title}'")
+            return 0
+        if any(a.filename == new for a in entry.attachments):
+            raise KpinError(
+                f"Attachment '{new}' already exists on entry '{entry.title}'"
+            )
+        attachment.filename = new
+        kp.save()
+        print(f"Renamed attachment {args.old} to {new} on '{entry.title}'")
+        return 0
+
+    raise KpinError(f"Unknown mv target: {args.kind}")
 
 
 def _local_config_path() -> Path:
@@ -926,17 +1359,199 @@ def cmd_status(args) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="kpin", description=__doc__)
-    parser.add_argument("--version", action="version", version=f"kpin {__version__}")
-    sub = parser.add_subparsers(dest="command", required=True)
+_TASKS = """Common tasks
+  add a secret         kpin add attribute API_KEY
+  rotate a secret      kpin add attribute API_KEY      (replaces; says Replaced)
+  new entry            kpin add entry npm-nairraf
+  attach a file        kpin add attachment cert.pem
+  reveal a value       kpin get attribute API_KEY
+  list names           kpin list attributes            (names only, never values)
+  remove               kpin rm attribute API_KEY
+  rename               kpin mv entry OLD NEW
+  use in a command     kpin run -- node app.js
 
-    def add_common(p):
+Vault commands: init, config, status, env, run, validate, scan
+"""
+
+_COMMAND_HINTS = {
+    "set": "'set' was replaced. Use: kpin add attribute KEY  (also add password, add attachment PATH)",
+    "entry": "'entry add' was replaced. Use: kpin add entry TITLE",
+    "create": "unknown command 'create'. To create an entry: kpin add entry TITLE",
+    "new": "unknown command 'new'. To create an entry: kpin add entry TITLE",
+    "delete": "'delete' is now 'rm'. Try: kpin rm entry TITLE",
+    "edit": "'edit' is now 'add'. Try: kpin add attribute KEY",
+    "update": "'update' is now 'add'. Try: kpin add attribute KEY",
+    "show": "'show' is now 'get'. Try: kpin get attribute KEY",
+    "cat": "'cat' is now 'get'. Try: kpin get attribute KEY",
+    "attach": "'attach' is the noun 'attachment'. Try: kpin add attachment PATH",
+}
+
+_VERB_ALIASES = {"ls": "list", "remove": "rm", "del": "rm", "rename": "mv"}
+_NOUN_ALIASES = {"attr": "attribute", "attach": "attachment", "pw": "password"}
+
+_HANDLERS = {
+    "add": cmd_add,
+    "get": cmd_get,
+    "list": cmd_list,
+    "rm": cmd_rm,
+    "mv": cmd_mv,
+    "init": cmd_init,
+    "config": cmd_config,
+    "status": cmd_status,
+    "env": cmd_env,
+    "run": cmd_run,
+    "validate": cmd_validate,
+    "scan": cmd_scan,
+}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = _StrictParser(
+        prog="kpin",
+        description=__doc__,
+        epilog=_TASKS,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=f"kpin {__version__}")
+    sub = parser.add_subparsers(dest="command", metavar="<verb> <noun>")
+
+    def common(p, entry=True):
         p.add_argument("--project", help="project name (registry lookup)")
         p.add_argument("--config", help="path to a .kpin config file")
+        if entry:
+            p.add_argument("--entry", help="entry title (default: configured entry)")
+
+    p = sub.add_parser("add", help="add an entry, or write/replace a value")
+    add_kind = p.add_subparsers(dest="kind", required=True, metavar="<noun>")
+
+    ap = add_kind.add_parser("entry", help="create an entry (refuses duplicates)")
+    common(ap, entry=False)
+    ap.add_argument("title", help="entry title")
+
+    ap = add_kind.add_parser(
+        "attribute", aliases=["attr"], help="write or replace an attribute"
+    )
+    common(ap)
+    ap.add_argument("key", help="attribute key")
+    ap.add_argument(
+        "--value", help="value on the command line (visible in shell history)"
+    )
+    ap.add_argument("--stdin", action="store_true", help="read value from stdin")
+
+    ap = add_kind.add_parser(
+        "password", aliases=["pw"], help="write or replace the entry password"
+    )
+    common(ap)
+    ap.add_argument(
+        "--value", help="value on the command line (visible in shell history)"
+    )
+    ap.add_argument("--stdin", action="store_true", help="read value from stdin")
+
+    ap = add_kind.add_parser(
+        "attachment",
+        aliases=["attach"],
+        help="attach a file (replaces a same-named one)",
+    )
+    common(ap)
+    ap.add_argument("path", nargs="?", help="file to attach (omit to be prompted)")
+    ap.add_argument("--as", dest="as_name", metavar="NAME", help="stored filename")
+
+    p = sub.add_parser("get", help="reveal one value (human only)")
+    get_kind = p.add_subparsers(dest="kind", required=True, metavar="<noun>")
+
+    gp = get_kind.add_parser(
+        "attribute", aliases=["attr"], help="print an attribute value"
+    )
+    common(gp)
+    gp.add_argument("key", help="attribute key")
+
+    gp = get_kind.add_parser(
+        "password", aliases=["pw"], help="print the entry password"
+    )
+    common(gp)
+
+    gp = get_kind.add_parser(
+        "attachment", aliases=["attach"], help="extract an attachment"
+    )
+    common(gp)
+    gp.add_argument("name", help="stored attachment filename")
+    gp.add_argument(
+        "--output",
+        help="write here (dir keeps stored name, or exact path); default: stdout",
+    )
+
+    p = sub.add_parser("list", aliases=["ls"], help="list names only (no values)")
+    common(p)
+    p.add_argument(
+        "kind",
+        nargs="?",
+        choices=[
+            "entry",
+            "entries",
+            "attr",
+            "attribute",
+            "attributes",
+            "attach",
+            "attachment",
+            "attachments",
+        ],
+        help="what to list (default: entries)",
+    )
+
+    p = sub.add_parser("rm", aliases=["remove", "del"], help="remove one exact thing")
+    rm_kind = p.add_subparsers(dest="kind", required=True, metavar="<noun>")
+
+    rp = rm_kind.add_parser("entry", help="send an entry to the Recycle Bin")
+    common(rp, entry=False)
+    rp.add_argument("title", help="entry title")
+    rp.add_argument("--purge", action="store_true", help="delete permanently (no bin)")
+    rp.add_argument(
+        "--force", action="store_true", help="allow removing the configured entry"
+    )
+
+    rp = rm_kind.add_parser("attribute", aliases=["attr"], help="remove an attribute")
+    common(rp)
+    rp.add_argument("key", help="attribute key")
+
+    rp = rm_kind.add_parser(
+        "attachment", aliases=["attach"], help="remove an attachment"
+    )
+    common(rp)
+    rp.add_argument("name", help="stored attachment filename")
+
+    rp = rm_kind.add_parser("password", aliases=["pw"], help="not possible; explains")
+    common(rp)
+
+    p = sub.add_parser(
+        "mv", aliases=["rename"], help="rename an entry, attribute or attachment"
+    )
+    mv_kind = p.add_subparsers(dest="kind", required=True, metavar="<noun>")
+
+    mp = mv_kind.add_parser("entry", help="rename an entry")
+    common(mp, entry=False)
+    mp.add_argument("old", help="current title")
+    mp.add_argument("new", help="new title")
+    mp.add_argument(
+        "--force", action="store_true", help="allow renaming the configured entry"
+    )
+
+    mp = mv_kind.add_parser("attribute", aliases=["attr"], help="rename an attribute")
+    common(mp)
+    mp.add_argument("old", help="current key")
+    mp.add_argument("new", help="new key")
+
+    mp = mv_kind.add_parser(
+        "attachment", aliases=["attach"], help="rename an attachment"
+    )
+    common(mp)
+    mp.add_argument("old", help="current filename")
+    mp.add_argument("new", help="new filename")
+
+    mp = mv_kind.add_parser("password", aliases=["pw"], help="not possible; explains")
+    common(mp)
 
     p = sub.add_parser("init", help="create a new project vault")
-    add_common(p)
+    common(p, entry=False)
 
     p = sub.add_parser("config", help="get/set/show settings (git-config style)")
     p.add_argument("key", nargs="?")
@@ -955,82 +1570,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p = sub.add_parser("status", help="show active vault")
-    add_common(p)
+    common(p, entry=False)
 
-    p = sub.add_parser("entry", help="manage vault entries")
-    entry_kind = p.add_subparsers(dest="kind", required=True)
-
-    ep = entry_kind.add_parser("add", help="create a new entry")
-    add_common(ep)
-    ep.add_argument("title", help="entry title")
-
-    p = sub.add_parser("list", help="list entries, attributes, or attachments")
-    list_kind = p.add_subparsers(dest="kind", required=True)
-
-    lp = list_kind.add_parser("entries", help="list entry titles")
-    add_common(lp)
-
-    lp = list_kind.add_parser("attributes", help="list attribute names (no values)")
-    add_common(lp)
-    lp.add_argument("--entry", help="entry title (default: configured entry)")
-
-    lp = list_kind.add_parser("attachments", help="list attachment filenames")
-    add_common(lp)
-    lp.add_argument("--entry", help="entry title (default: configured entry)")
-
-    p = sub.add_parser("set", help="set a password, attribute, or attachment")
-    set_kind = p.add_subparsers(dest="kind", required=True)
-
-    sp = set_kind.add_parser("password", help="set the entry's password field")
-    add_common(sp)
-    sp.add_argument("value", nargs="?", help="new password")
-    sp.add_argument("--entry", help="entry title (default: configured entry)")
-    sp.add_argument("--stdin", action="store_true", help="read value from stdin")
-
-    sp = set_kind.add_parser("attribute", help="set an attribute (custom property)")
-    add_common(sp)
-    sp.add_argument("key", help="attribute key")
-    sp.add_argument("value", nargs="?", help="attribute value")
-    sp.add_argument("--entry", help="entry title (default: configured entry)")
-    sp.add_argument("--stdin", action="store_true", help="read value from stdin")
-
-    sp = set_kind.add_parser("attachment", help="attach a binary file to the entry")
-    add_common(sp)
-    sp.add_argument("file", help="path to the file to attach")
-    sp.add_argument("--entry", help="entry title (default: configured entry)")
-
-    p = sub.add_parser("get", help="reveal a password, attribute, or attachment")
-    get_kind = p.add_subparsers(dest="kind", required=True)
-
-    sp = get_kind.add_parser("password", help="print the entry's password field")
-    add_common(sp)
-    sp.add_argument("--entry", help="entry title (default: configured entry)")
-
-    sp = get_kind.add_parser("attribute", help="print an attribute value")
-    add_common(sp)
-    sp.add_argument("key", help="attribute key")
-    sp.add_argument("--entry", help="entry title (default: configured entry)")
-
-    sp = get_kind.add_parser("attachment", help="extract an attachment")
-    add_common(sp)
-    sp.add_argument("--entry", help="entry title (default: configured entry)")
-    sp.add_argument(
-        "--name",
-        required=True,
-        help="attachment filename (see 'kpin list attachments')",
-    )
-    sp.add_argument(
-        "--output",
-        help="write attachment here (dir keeps stored name, or exact path)",
-    )
-
-    p = sub.add_parser("env", help="print all attributes as KEY=value")
-    add_common(p)
-    p.add_argument("--entry", help="entry title (default: configured entry)")
+    p = sub.add_parser("env", help="print all attributes as KEY=value (human only)")
+    common(p)
 
     p = sub.add_parser("run", help="run a command with secrets injected")
-    add_common(p)
-    p.add_argument("--entry", help="entry title (default: configured entry)")
+    common(p)
     p.add_argument(
         "--name",
         help="also materialize this attachment as $KPIN_FILE (exact stored filename)",
@@ -1059,13 +1605,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("cmd", nargs=argparse.REMAINDER)
 
     p = sub.add_parser("validate", help="check required secrets are present")
-    add_common(p)
-    p.add_argument("--entry", help="entry title (default: configured entry)")
+    common(p)
     p.add_argument("keys", nargs="*")
 
     p = sub.add_parser(
-        "scan",
-        help="audit the vault setup and shell history for secret sprawl",
+        "scan", help="audit the vault setup and shell history for secret sprawl"
     )
     scan_sub = p.add_subparsers(dest="scan_kind")
     audit = scan_sub.add_parser(
@@ -1081,24 +1625,23 @@ def build_parser() -> argparse.ArgumentParser:
     hist.add_argument("--project", help="project name (registry lookup)")
     hist.add_argument("--config", help="path to a .kpin config file")
 
+    sub.add_parser("help", help="show the task cheat sheet")
+
     return parser
 
 
 def dispatch(args) -> int:
-    handlers = {
-        "init": cmd_init,
-        "config": cmd_config,
-        "status": cmd_status,
-        "entry": cmd_entry,
-        "list": cmd_list,
-        "set": cmd_set,
-        "get": cmd_get,
-        "env": cmd_env,
-        "run": cmd_run,
-        "validate": cmd_validate,
-        "scan": cmd_scan,
-    }
-    return handlers[args.command](args)
+    command = _VERB_ALIASES.get(args.command or "", args.command)
+    if command in (None, "help"):
+        print(_TASKS)
+        return 0
+    handler = _HANDLERS.get(command)
+    if handler is None:
+        print(f"kpin: unknown command '{args.command}'", file=sys.stderr)
+        return 2
+    if getattr(args, "kind", None):
+        args.kind = _NOUN_ALIASES.get(args.kind, args.kind)
+    return handler(args)
 
 
 def main() -> None:

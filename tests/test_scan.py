@@ -174,6 +174,34 @@ def test_scan_history_stdin_not_flagged(isolated_env, monkeypatch):
     assert "no leaked kpin secrets" in r["out"]
 
 
+def test_scan_history_prompting_forms_not_flagged(isolated_env, monkeypatch):
+    """Flags are not secrets: the prompt form and a --std typo must stay quiet."""
+    home = isolated_env["home"]
+    hist = home / ".bash_history"
+    hist.write_text(
+        "kpin set attribute API_KEY\n"
+        "kpin set attribute API_KEY --entry prod\n"
+        "kpin set password --entry prod --config ./cfg.json\n"
+        "kpin set attribute API_KEY --entry=prod\n"
+        "kpin set attribute API_KEY --std\n"
+    )
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    r = run_cli(["scan", "history", "--shell", "bash"])
+    assert r["rc"] == 0, r["out"]
+    assert "WARN" not in r["out"]
+
+
+def test_scan_history_flags_still_flagged_after_flags(isolated_env, monkeypatch):
+    home = isolated_env["home"]
+    hist = home / ".bash_history"
+    hist.write_text("kpin set attribute API_KEY --entry prod leakedvalue\n")
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    r = run_cli(["scan", "history", "--shell", "bash"])
+    assert r["rc"] == 1
+    assert "leakedvalue" not in r["out"]
+    assert "kpin set attribute API_KEY ***" in r["out"]
+
+
 def test_scan_history_zsh_extended(isolated_env, monkeypatch):
     home = isolated_env["home"]
     hist = home / ".zsh_history"
@@ -205,3 +233,61 @@ def test_scan_history_missing_file_not_fatal(isolated_env, monkeypatch):
     r = run_cli(["scan", "history", "--shell", "bash"])
     assert r["rc"] == 0
     assert "OK" in r["out"]
+
+
+def test_scan_history_flags_add_form(isolated_env, monkeypatch):
+    home = isolated_env["home"]
+    hist = home / ".bash_history"
+    hist.write_text("kpin add attribute API_KEY abcd1234\n")
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    r = run_cli(["scan", "history", "--shell", "bash"])
+    assert r["rc"] == 1
+    assert "kpin add attribute API_KEY ***" in r["out"]
+    assert "abcd1234" not in r["out"]
+
+
+def test_scan_history_add_safe_forms_are_quiet(isolated_env, monkeypatch):
+    home = isolated_env["home"]
+    hist = home / ".bash_history"
+    hist.write_text(
+        "kpin add attribute API_KEY\n"
+        "kpin add entry npm-nairraf\n"
+        "kpin add attachment cert.pem\n"
+        "kpin add attachment cert.pem --as prod.pem\n"
+        "printf x | kpin add attribute API_KEY --stdin\n"
+        "kpin rm attribute API_KEY\n"
+        "kpin mv entry a b\n"
+    )
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    r = run_cli(["scan", "history", "--shell", "bash"])
+    assert r["rc"] == 0, r["out"]
+
+
+def test_scan_history_flags_aliases_and_compound_commands(isolated_env, monkeypatch):
+    home = isolated_env["home"]
+    hist = home / ".bash_history"
+    hist.write_text(
+        "cd /tmp && kpin add attr API_KEY leaked-one\n"
+        "kpin add pw leaked-two\n"
+    )
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    r = run_cli(["scan", "history", "--shell", "bash"])
+    assert r["rc"] == 1
+    assert "leaked-one" not in r["out"] and "leaked-two" not in r["out"]
+    assert r["out"].count("***") == 2
+
+
+def test_scan_history_flags_value_flag(isolated_env, monkeypatch):
+    home = isolated_env["home"]
+    hist = home / ".bash_history"
+    hist.write_text(
+        "kpin add attribute API_KEY --value leaked-one\n"
+        "kpin add attribute OTHER --value=leaked-two\n"
+        "kpin add pw --value leaked-three\n"
+    )
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    r = run_cli(["scan", "history", "--shell", "bash"])
+    assert r["rc"] == 1
+    for leak in ("leaked-one", "leaked-two", "leaked-three"):
+        assert leak not in r["out"]
+    assert r["out"].count("***") == 3
