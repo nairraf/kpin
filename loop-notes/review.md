@@ -46,3 +46,38 @@ Reviewed working tree at `/home/tars/Projects/kpin-readme` against `d4ba8d5..HEA
 ## Verdict
 
 **CHANGES REQUIRED** — 0 HIGH, 1 MEDIUM, 4 LOW (+ 1 LOW taste).
+
+
+---
+
+## Round 2 verification
+
+Verified commit `92f244f` (`docs: remediate cold review of the README`) on branch `readme-user-first` (with D13 and D17 accepted as decided).
+
+### Finding disposition
+
+- `README.md:40` (MEDIUM — `cd my-project` in Quick start) — **FIXED** at `README.md:39-46,48`. `cd my-project` was removed and line 48 uses `<project>.kdbx`. Verbatim execution of `README.md:40-45` inside an empty `mktemp -d` directory with `HOME=$(mktemp -d)` succeeded with exit code `0` (`OK`, `API_KEY`, `API_KEY: present`).
+- `README.md:110` (LOW — omitted `kpin <command> --help`) — **FIXED** at `README.md:109` (`and kpin <command> --help or kpin <verb> <noun> --help for flags`).
+- `README.md:112` (LOW — overgeneralized `add` upsert & missing `mv`) — **FIXED** at `README.md:111` (`` `add attribute` upserts ...; `add entry` is create-only `` and `` `rename` (for `mv`) ``; D17's `over entry, attribute, attachment and password` preserved).
+- `README.md:22` (LOW — omitted `uv` prerequisite) — **FIXED** at `README.md:22` (`` Requires Python 3.9+ and `uv` ``).
+- `README.md:44` (LOW — POSIX shell assumption on `sh -c`) — **FIXED** at `README.md:52` (`` (`sh -c` assumes a POSIX shell.) ``).
+- `README.md:127` (LOW taste — `./build.sh` framing) — **FIXED** at `README.md:126` (`./build.sh`, `your command`).
+
+### Re-checked criteria & regression scan
+
+- **Criterion 2 (verbatim execution & target framing):** **PASS** — `README.md:40-45` runs verbatim with exit code `0` in a fresh project directory, and `./build.sh` (`README.md:126`) is explicitly marked `your command`.
+- **Criterion 8 (table ≤ 8 rows & help pointers):** **PASS** — 8-row table at `README.md:98-107`; `README.md:109` points to `kpin help`, `kpin --help`, `kpin <command> --help`, and `kpin <verb> <noun> --help`.
+- **Regression check on other edits:** `README.md:37` (`An attribute's name becomes its environment variable name.`), `:48` (`<project>.kdbx`), `:96` (agent safety), `:101-106` (shortened table cells), `:132` (D13), and `:153` (keyfile backup) all match `kpin/cli.py`. `kpin/cli.py` is unchanged since `f7c36a2`; `grep -i 'keepassxc-cli'` and PII/jargon greps still return 0 matches.
+
+### Word count (`wc -w README.md`) & section caps
+
+- **Total (`wc -w README.md`):** **1,154 words** (within `1,000–1,180` target band, under `1,250` hard ceiling).
+- **Sections 1–3 total:** **340 words** (`73 + 108 + 159 ≤ 410` cap).
+- **Touched sections (raw whitespace tokens vs. brief table cap):**
+  - Section 2 (`## Install`): **108** / cap `125` (inside cap).
+  - Section 3 (`## Quick start`): **159** / cap `175` (inside cap).
+  - Section 6 (`## Everyday commands & agent safety`): **259** / cap `255` (+4 raw whitespace tokens when markdown heading/table syntax `##`, `|---|---|---|`, `|` is counted).
+  - Section 7 (`## Clean environments & auditing`): **141** / cap `140` (+1 raw whitespace token when `##` and ```` ```bash ```` fence tokens are counted).
+  - Section 8 (`## Vault layout, config & security`): **136** / cap `135` (+1 raw whitespace token when `##`, JSON/bash fence tokens, and `{`/`}` are counted; unchanged from Round 1).
+
+VERDICT: APPROVE
