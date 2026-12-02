@@ -1625,6 +1625,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser(
         "scan", help="audit the vault setup and shell history for secret sprawl"
     )
+    p.set_defaults(silent=False, project=None, config=None)
     scan_sub = p.add_subparsers(dest="scan_kind")
     audit = scan_sub.add_parser(
         "audit", help="check vault/keyfile/.kpin/git hygiene (default)"
