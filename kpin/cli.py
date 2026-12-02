@@ -193,18 +193,31 @@ def _to_portable_path(raw_base: str, filename: str) -> str:
         return str(p / filename)
 
 
+def _exists(path: Path) -> bool:
+    """Path.exists() that never raises.
+
+    Python 3.9 propagates PermissionError when a parent directory is not
+    traversable (newer versions return False), which is exactly the case a
+    cross-platform fallback path hits.
+    """
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
 def _resolve_portable_path(raw: str) -> Path:
     """Resolve a path with ~ expansion and cross-platform OS home fallback."""
     if not raw:
         return Path("")
     p = Path(raw).expanduser()
-    if p.exists():
+    if _exists(p):
         return p
     # Cross-platform fallback: e.g. /home/<user>/... on macOS or /Users/<user>/... on Linux
     m = re.match(r"^/(?:home|Users)/[^/]+/(.+)$", raw)
     if m:
         candidate = (Path.home() / m.group(1)).resolve()
-        if candidate.exists():
+        if _exists(candidate):
             return candidate
     return p
 
@@ -387,7 +400,7 @@ def cmd_init(args) -> int:
         "entry": "default",
     }
     db, keyfile = Path(data["db"]).expanduser(), Path(data["keyfile"]).expanduser()
-    if db.exists() or keyfile.exists():
+    if _exists(db) or _exists(keyfile):
         print(f"Vault already exists for '{name}' at {db}", file=sys.stderr)
         return 1
 
@@ -628,7 +641,7 @@ def _output_path(output: str, filename: str) -> Path:
     if (
         out.is_dir()
         or str(out).endswith(os.sep)
-        or (out.suffix == "" and not out.exists())
+        or (out.suffix == "" and not _exists(out))
     ):
         out = out / _safe_attachment_name(filename)
     out.parent.mkdir(parents=True, exist_ok=True)
