@@ -150,7 +150,7 @@ jobs:
                   parts = pathlib.PurePosixPath(member).parts
                   base = parts[-1] if parts else ""
                   assert not (forbidden_parts & set(parts)), f"Forbidden path in sdist: {member}"
-                  assert not base.endswith(forbidden_suffixes), f"Forbidden secret file in sdist: {member}"
+                  assert not base.lower().endswith(forbidden_suffixes), f"Forbidden secret file in sdist: {member}"
                   assert base != ".env" and not base.startswith(".env."), f"Forbidden .env in sdist: {member}"
 
           print(f"Verified wheel ({len(names)} files) and sdist cleanly for kpin {version}")
