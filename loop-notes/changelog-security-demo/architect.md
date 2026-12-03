@@ -22,7 +22,7 @@
 - `~/ai/memory/projects/kpin/specs/cli.md` — Authoritative CLI contract v9 (`init`, `add attribute KEY --stdin`, `list attributes`, `validate`, `run -- CMD`, `get`/`env` as human-only reveals, `scan`, exit codes `0`/`1`/`2`, attachment safe-basename validation, `--project` > `.kpin` precedence). Governed exact demo commands/outputs and `SECURITY.md` scope statements.
 - `~/ai/memory/projects/kpin/constraints/security.md` — Threat model and non-negotiables: never print secrets on automated paths, `get`/`env` human-only, keyfiles are machine-local `0600` and never synced, mock-first testing (`MOCK_*` in temp `HOME`), CI least privilege (`permissions: contents: read`, pinned action SHAs), and `package` job as a security gate. Governed `SECURITY.md`, demo isolation, and CI sdist checks.
 - `~/ai/memory/projects/kpin/constraints/platform.md` — Primary targets Linux and macOS, Windows unvalidated, `pykeepass` as sole runtime dependency (no new deps for changelog), portable `~` paths, `keepassxc-cli` not required.
-- Repo files inspected: `README.md` (`1,170` words), `pyproject.toml` (`requires-python = ">=3.9"`, `packages = ["kpin"]`), `.github/workflows/ci.yml` (`test` 3.9/3.14, `test-macos` 3.14, `package`), `.gitignore`, `kpin/cli.py` (exact output strings for `init`/`add`/`list`/`validate`/`run` and exact audit/history/temp-file implementation for `SECURITY.md`), `tests/conftest.py`, `loop-notes/ci-and-badges/architect.md`, `loop-notes/ci-and-badges/coder.md` (verified setuptools default sdist contents), and full `git log` (34 commits on `cced977`, zero tags).
+- Repo files inspected: `README.md` (`1,170` words), `pyproject.toml` (`requires-python = ">=3.9"`, `packages = ["kpin"]`), `.github/workflows/ci.yml` (`test` 3.9/3.14, `test-macos` 3.14, `package`), `.gitignore`, `kpin/cli.py` (exact output strings for `init`/`add`/`list`/`validate`/`run` and exact audit/history/temp-file implementation for `SECURITY.md`), `tests/conftest.py`, `loop-notes/ci-and-badges/architect.md`, `loop-notes/ci-and-badges/coder.md` (verified setuptools default sdist contents), and full `git log` (42 commits on `cced977`, zero tags).
 
 ### Skipped
 
@@ -183,7 +183,7 @@ Recognized conventional types are split into **mapped** and **explicitly omitted
 
 ### Worked example: what today's history (`cced977`) generates
 
-At `cced977` (33 commits on `origin/main`, 0 tags; the `84e2808` branch-prompt commit is `chore:` and omitted), `python3 scripts/changelog.py` produces:
+At `cced977` (42 commits on `origin/main`, 0 tags; the `84e2808` branch-prompt commit is `chore:` and omitted), `python3 scripts/changelog.py` produces:
 
 ```markdown
 # Changelog
