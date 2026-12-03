@@ -143,14 +143,26 @@ jobs:
               metadata = zf.read(f"{dist_info}METADATA").decode("utf-8")
               assert "Requires-Dist: pykeepass>=4.0" in metadata, "Missing pykeepass>=4.0 dependency in METADATA"
 
-          forbidden_parts = {".agents", "AGENTS.md", ".kpin", "loop-notes", ".git", ".venv"}
+          forbidden_parts = {
+              ".agents",
+              "AGENTS.md",
+              ".kpin",
+              "loop-notes",
+              ".git",
+              ".venv",
+              "demo",
+              "docs",
+              "scripts",
+          }
           forbidden_suffixes = (".kdbx", ".key", ".keyx")
+          forbidden_asset_suffixes = (".gif", ".cast")
           with tarfile.open(sdist, "r:gz") as tf:
               for member in tf.getnames():
                   parts = pathlib.PurePosixPath(member).parts
                   base = parts[-1] if parts else ""
                   assert not (forbidden_parts & set(parts)), f"Forbidden path in sdist: {member}"
                   assert not base.lower().endswith(forbidden_suffixes), f"Forbidden secret file in sdist: {member}"
+                  assert not base.lower().endswith(forbidden_asset_suffixes), f"Forbidden demo/media asset in sdist: {member}"
                   assert base != ".env" and not base.startswith(".env."), f"Forbidden .env in sdist: {member}"
 
           print(f"Verified wheel ({len(names)} files) and sdist cleanly for kpin {version}")

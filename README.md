@@ -11,6 +11,8 @@ Inject secrets from a KeePass (KDBX) vault into dev commands — without printin
 - Injected into a single child process, never printed
 - Per-project isolation that is structural: separate vault, separate keyfile
 
+![kpin terminal demo: init vault, add secret via stdin, inject into a child command without printing it](docs/demo.gif)
+
 ## Install
 
 ```bash
@@ -155,6 +157,8 @@ kpin config --unset key_dir
 
 Vaults are keyfile-only: the keyfile **is** the key. Losing `~/.keys/<project>.key` permanently locks the `.kdbx`, and `kpin init` will not overwrite an existing vault. Back keyfiles up offline; never sync them to cloud or git. A teammate or second machine runs `kpin init`, or receives the `.kdbx` and `.key` out-of-band and creates a local `.kpin`.
 
+To report a security vulnerability, see [SECURITY.md](SECURITY.md).
+
 ## Development & license
 
 ```bash
@@ -165,3 +169,5 @@ uv run pytest -q
 ```
 
 From a checkout, `python -m kpin` also works. MIT licensed.
+
+Release history lives in [CHANGELOG.md](CHANGELOG.md).
