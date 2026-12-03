@@ -1,4 +1,4 @@
-"""kpin - KeePassXC-backed secret injector for dev projects."""
+"""kpin - KeePass (KDBX)-backed secret injector for dev projects."""
 
 from .cli import main
 
