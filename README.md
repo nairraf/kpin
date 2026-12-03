@@ -1,5 +1,8 @@
 # kpin
 
+[![CI status](https://github.com/nairraf/kpin/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nairraf/kpin/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/nairraf/kpin)](LICENSE)
+
 Inject secrets from a KeePass (KDBX) vault into dev commands — without printing them to stdout.
 
 `kpin` gives each project its own KeePass vault — a standard `.kdbx` file — and keyfile, then injects secrets into one child process. Values never land in shell history, logs, or an agent's context.
@@ -19,7 +22,7 @@ kpin --version
 kpin 0.3.0
 ```
 
-Requires Python 3.9+ and `uv` (pykeepass is installed automatically; Linux and macOS validated, Windows unvalidated). No GUI is needed: the vault is a standard KDBX 4 file, so any KeePass-compatible client opens it (KeePassXC, KeePass 2.x, MacPass, KeePassDX, Strongbox).
+Requires Python 3.9+ and `uv` (pykeepass is installed automatically; Linux and macOS tested in CI, Windows untested). No GUI is needed: the vault is a standard KDBX 4 file, so any KeePass-compatible client opens it (KeePassXC, KeePass 2.x, MacPass, KeePassDX, Strongbox).
 
 Upgrade or remove the CLI:
 
