@@ -304,6 +304,16 @@ $ grep -E '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' SECURITY.md
 It states latest `0.x` only, single maintainer, best-effort, no bounty, and every
 in-scope/out-of-scope item from the brief.
 
+**Handoff for Ian (one-time GitHub toggle):** open
+`https://github.com/nairraf/kpin/settings/security_analysis` (**Settings → Code
+security / Security & analysis**) and enable **Private vulnerability
+reporting**. Confirm definitively with
+`gh api repos/nairraf/kpin/private-vulnerability-reporting` — it must return
+HTTP 200 with `{"enabled": true}`. A reviewer without admin can sign in and open
+`https://github.com/nairraf/kpin/security/advisories`; the **Report a
+vulnerability** button should be visible. Until the toggle is on, the
+`/security/advisories/new` link 404s for signed-in users.
+
 ### D5 — real, regenerable, clean demo
 
 ```text
