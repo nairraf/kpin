@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""kpin - inject secrets from a KeePassXC vault into dev commands.
+"""kpin - inject secrets from a KeePass (KDBX) vault into dev commands.
 
 Resolves a per-project vault (via a local `.kpin` file or a global registry),
 then reads/decrypts secrets and injects them into a child process without
 printing values to stdout.
 
-Requires: Python 3.9+, pykeepass. KeePassXC is optional (GUI browsing/editing only).
+Requires: Python 3.9+, pykeepass. A KeePass-compatible client (e.g.
+KeePassXC) is optional, for browsing or editing the vault.
 
 Config resolution order:
   1. --config <path>
@@ -330,7 +331,7 @@ def _one(likewise: list, title: str, state: str = "live"):
     if len(likewise) > 1:
         raise KpinError(
             f"{len(likewise)} {state} entries are titled '{title}'. kpin addresses "
-            f"entries by title, so rename the duplicates in KeePassXC first."
+            f"entries by title, so rename the duplicates in your KeePass client first."
         )
     return likewise[0]
 
@@ -343,8 +344,8 @@ def _entry(kp, config: ProjectConfig, entry_name: str | None = None):
     if not live:
         if _titled(kp, title, live=False):
             raise KpinError(
-                f"Entry '{title}' is in the KeePassXC Recycle Bin. Restore it in "
-                f"KeePassXC, or create a new one: kpin add entry {title}"
+                f"Entry '{title}' is in the KeePass Recycle Bin. Restore it in "
+                f"your KeePass client, or create a new one: kpin add entry {title}"
             )
         raise KpinError(f"Entry '{title}' not found in {config.db}")
     return _one(live, title)
@@ -379,7 +380,7 @@ def _attachment(entry, name: str):
     if len(matches) > 1:
         raise KpinError(
             f"{len(matches)} attachments on '{entry.title}' are named '{name}'. "
-            f"Remove the duplicate in KeePassXC first."
+            f"Remove the duplicate in your KeePass client first."
         )
     return matches[0]
 
@@ -615,7 +616,7 @@ def cmd_add(args) -> int:
         if len(existing) > 1:
             raise KpinError(
                 f"{len(existing)} attachments on '{entry.title}' are named '{name}'. "
-                f"Remove the duplicate in KeePassXC first."
+                f"Remove the duplicate in your KeePass client first."
             )
         if existing:
             if existing[0].binary == data:
