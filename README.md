@@ -1,7 +1,7 @@
 # kpin
 
 [![CI status](https://github.com/nairraf/kpin/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nairraf/kpin/actions/workflows/ci.yml)
-[![License](https://img.shields.io/github/license/nairraf/kpin)](LICENSE)
+[![License: MIT](https://img.shields.io/github/license/nairraf/kpin)](LICENSE)
 
 Inject secrets from a KeePass (KDBX) vault into dev commands — without printing them to stdout.
 
