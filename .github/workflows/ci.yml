@@ -1,0 +1,197 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (Linux, Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.14"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies (locked)
+        run: uv sync --locked
+
+      - name: Run pytest
+        run: |
+          uv run --no-sync python --version
+          uv run --no-sync pytest -q
+
+  test-macos:
+    name: Test (macOS, Python 3.14)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          python-version: "3.14"
+
+      - name: Install dependencies (locked)
+        run: uv sync --locked
+
+      - name: Run pytest
+        run: |
+          uv run --no-sync python --version
+          uv run --no-sync pytest -q
+
+  package:
+    name: Build & verify wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          python-version: "3.14"
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Verify wheel and sdist contents
+        run: |
+          uv run --no-project python - <<'PY'
+          import ast
+          import pathlib
+          import tarfile
+          import tomllib
+          import zipfile
+
+          with open("pyproject.toml", "rb") as f:
+              version = tomllib.load(f)["project"]["version"]
+
+          dist = pathlib.Path("dist")
+          wheels = sorted(dist.glob("*.whl"))
+          sdists = sorted(dist.glob("*.tar.gz"))
+          assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist, found {sdists}"
+
+          whl = wheels[0]
+          sdist = sdists[0]
+          expected_whl = f"kpin-{version}-py3-none-any.whl"
+          assert whl.name == expected_whl, f"Expected {expected_whl}, got {whl.name}"
+
+          dist_info = f"kpin-{version}.dist-info/"
+          required_members = {
+              "kpin/__init__.py",
+              "kpin/__main__.py",
+              "kpin/cli.py",
+              f"{dist_info}METADATA",
+              f"{dist_info}WHEEL",
+              f"{dist_info}RECORD",
+              f"{dist_info}entry_points.txt",
+              f"{dist_info}licenses/LICENSE",
+          }
+
+          with zipfile.ZipFile(whl) as zf:
+              names = set(zf.namelist())
+              missing = required_members - names
+              assert not missing, f"Wheel missing required files: {sorted(missing)}"
+
+              for name in sorted(names):
+                  in_pkg = name.startswith("kpin/") and name.endswith(".py") and "__pycache__" not in name
+                  in_info = name.startswith(dist_info)
+                  assert in_pkg or in_info, f"Unexpected member in wheel: {name}"
+
+              # Verify kpin/__init__.py __version__ matches pyproject.toml
+              init_src = zf.read("kpin/__init__.py").decode("utf-8")
+              init_ver = None
+              for node in ast.parse(init_src).body:
+                  if isinstance(node, ast.Assign):
+                      for target in node.targets:
+                          if isinstance(target, ast.Name) and target.id == "__version__":
+                              init_ver = ast.literal_eval(node.value)
+              assert init_ver == version, f"Version drift: pyproject={version!r}, __init__={init_ver!r}"
+
+              # Verify console_scripts entry point and runtime dependency
+              entry_points = zf.read(f"{dist_info}entry_points.txt").decode("utf-8")
+              assert "kpin = kpin.cli:main" in entry_points, f"Missing console script: {entry_points}"
+              metadata = zf.read(f"{dist_info}METADATA").decode("utf-8")
+              assert "Requires-Dist: pykeepass>=4.0" in metadata, "Missing pykeepass>=4.0 dependency in METADATA"
+
+          forbidden_parts = {".agents", "AGENTS.md", ".kpin", "loop-notes", ".git", ".venv"}
+          forbidden_suffixes = (".kdbx", ".key", ".keyx")
+          with tarfile.open(sdist, "r:gz") as tf:
+              for member in tf.getnames():
+                  parts = pathlib.PurePosixPath(member).parts
+                  base = parts[-1] if parts else ""
+                  assert not (forbidden_parts & set(parts)), f"Forbidden path in sdist: {member}"
+                  assert not base.endswith(forbidden_suffixes), f"Forbidden secret file in sdist: {member}"
+                  assert base != ".env" and not base.startswith(".env."), f"Forbidden .env in sdist: {member}"
+
+          print(f"Verified wheel ({len(names)} files) and sdist cleanly for kpin {version}")
+          PY
+
+      - name: Smoke-test installed wheel in fresh venv and temp HOME
+        run: |
+          set -euo pipefail
+          EXPECTED_VERSION="$(uv run --no-project python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          WHEEL_PATH="$(realpath dist/kpin-*.whl)"
+          SMOKE="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE"' EXIT
+
+          mkdir -p "$SMOKE/home" "$SMOKE/proj"
+          uv venv "$SMOKE/venv" --python 3.14
+          uv pip install --python "$SMOKE/venv/bin/python" "$WHEEL_PATH"
+
+          cd "$SMOKE/proj"
+          export HOME="$SMOKE/home"
+          export XDG_CONFIG_HOME="$SMOKE/home/.config"
+          unset KPIN_CONFIG
+
+          CLI_VER="$("$SMOKE/venv/bin/kpin" --version)"
+          test "$CLI_VER" = "kpin $EXPECTED_VERSION"
+          MOD_VER="$("$SMOKE/venv/bin/python" -m kpin --version)"
+          test "$MOD_VER" = "kpin $EXPECTED_VERSION"
+
+          "$SMOKE/venv/bin/kpin" init --project smoke
+          test -f "$SMOKE/proj/.kpin"
+          test -f "$SMOKE/home/.kpin/smoke.kdbx"
+          test -f "$SMOKE/home/.keys/smoke.key"
+          "$SMOKE/venv/bin/python" -c 'import os, pathlib; mode = pathlib.Path(os.environ["HOME"], ".keys", "smoke.key").stat().st_mode & 0o777; assert mode == 0o600, oct(mode)'
+
+          ADD_OUT="$(printf %s "smoke-secret-value" | "$SMOKE/venv/bin/kpin" add attribute SMOKE_KEY --stdin)"
+          case "$ADD_OUT" in
+            *"Added SMOKE_KEY"*) ;;
+            *) echo "Unexpected add output: $ADD_OUT"; exit 1 ;;
+          esac
+          case "$ADD_OUT" in
+            *"smoke-secret-value"*) echo "Secret value leaked to stdout!"; exit 1 ;;
+          esac
+
+          RUN_OUT="$("$SMOKE/venv/bin/kpin" run -- "$SMOKE/venv/bin/python" -c 'import os; assert os.environ.get("SMOKE_KEY") == "smoke-secret-value"; print("INJECT_OK")')"
+          test "$RUN_OUT" = "INJECT_OK"
