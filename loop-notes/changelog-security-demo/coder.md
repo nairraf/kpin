@@ -3,9 +3,12 @@
 - **Worktree:** `~/Projects/kpin-docs`
 - **Branch:** `changelog-security-demo` (base `cced977` on `origin/main`)
 - **Final commit:** `chore: add changelog generator, security policy, and terminal demo`
-- **Scope:** only the ten files named in the brief. No changes to `kpin/`,
-  `pyproject.toml`, `uv.lock`, or existing tests. Nothing pushed, tagged, or
-  opened as a PR.
+- **Scope:** only the ten files named in the brief, plus this report. No changes
+  to `kpin/`, `pyproject.toml`, `uv.lock`, or existing tests. Nothing pushed,
+  tagged, or opened as a PR. A pre-existing edit to
+  `loop-notes/changelog-security-demo/architect.md` and the untracked
+  `loop-notes/changelog-security-demo/prompts/reviewer.md` were left untouched
+  and uncommitted.
 - **Route:** cross-model loop (architect brief → implementer → cold review).
 
 ## 1. TDD evidence for the generator
