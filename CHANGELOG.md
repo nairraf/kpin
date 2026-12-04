@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking Changes
 
+- replace run --name/--output with --attach @DEST, add SIGTERM cleanup and list all (`4e65d8c`)
+  - `--name` and `--output` are removed from `kpin run`; use `--attach NAME:VAR` or `--attach NAME:@DEST` (or `kpin get attachment NAME --output DIR|PATH` for persistent extraction).
 - verb-noun CLI (add/get/list/rm/mv) with recycle-bin deletion (`55979a9`)
   - `kpin set ...` and `kpin entry add ...` are removed; selos and finance must move to `kpin add ...`.
 

@@ -21,7 +21,7 @@ kpin --version
 ```
 
 ```text
-kpin 0.3.0
+kpin 0.4.0
 ```
 
 Requires Python 3.9+ and `uv` (pykeepass is installed automatically; Linux and macOS tested in CI, Windows untested). No GUI is needed: the vault is a standard KDBX 4 file, so any KeePass-compatible client opens it (KeePassXC, KeePass 2.x, MacPass, KeePassDX, Strongbox).
