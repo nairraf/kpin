@@ -43,16 +43,19 @@ and disclosure is coordinated once a fix is available. There is no bug bounty.
   commands (`run`, `add`, `rm`, `mv`, `list`, `validate`, `status`, `init`,
   `config`, `scan`), error or usage messages, and redacted outputs.
 - **Keyfile and vault path handling:** keyfile permissions (must be created
-  `0600` on POSIX), attachment filename traversal or `--output` directory
-  escapes, and symlink or config-resolution bugs (`--config`, `$KPIN_CONFIG`,
-  `--project`, `.kpin` walk-up, portable-path fallback).
+  `0600` on POSIX), attachment filename traversal, `--output` directory
+  escapes, `--attach NAME:@DEST` destination escapes or existing-file/symlink
+  overwrite bugs, and symlink or config-resolution bugs (`--config`,
+  `$KPIN_CONFIG`, `--project`, `.kpin` walk-up, portable-path fallback).
 - **Injection into the child environment:** unintended exposure of the entry
   password without `--password`, `--clean-env` allowlist bypasses leaking
-  parent environment variables, and `--attach NAME:VAR` env-var validation or
-  overwrite bugs.
-- **Temp-file lifetime and permissions for attachments:** materialized
-  attachments (`run --name`, `run --attach`) written with loose permissions,
-  predictable paths, or left on disk after exit when `--keep` is not set.
+  parent environment variables, and `--attach NAME:VAR|@DEST` env-var/target
+  validation or overwrite bugs.
+- **Materialized-file lifetime and permissions for attachments:** materialized
+  attachments (`run --attach NAME:VAR|@DEST`) written with loose permissions,
+  predictable temp paths, silent overwrites of existing paths/symlinks, or
+  left on disk after exit (including `SIGTERM`/`SIGHUP`) when `--keep` is not
+  set.
 - **Unsafe defaults:** destructive commands targeting the wrong vault, silent
   vault or entry overwrites, flag-abbreviation ambiguity, or fabricated default
   secrets.

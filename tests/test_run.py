@@ -1,8 +1,13 @@
 import json
 import os
+import signal
+import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+
+import pytest
 
 from tests.helpers import run_cli
 
@@ -49,8 +54,8 @@ def test_run_with_attachment_temp_cleans_up(isolated_env, mock_vault):
             "run",
             "--config",
             cfg,
-            "--name",
-            mock_vault["att_name"],
+            "--attach",
+            f"{mock_vault['att_name']}:KPIN_FILE",
             "--",
             sys.executable,
             "-c",
@@ -65,7 +70,7 @@ def test_run_with_attachment_temp_cleans_up(isolated_env, mock_vault):
     assert not list(Path(tempfile.gettempdir()).glob("kpin-*"))
 
 
-def test_run_with_attachment_output_dir_keeps_file(isolated_env, mock_vault):
+def test_run_attach_dest_dir_keeps_file(isolated_env, mock_vault):
     cfg = str(mock_vault["home"] / "cfg.json")
     out_dir = mock_vault["home"] / "out"
     r = run_cli(
@@ -73,10 +78,8 @@ def test_run_with_attachment_output_dir_keeps_file(isolated_env, mock_vault):
             "run",
             "--config",
             cfg,
-            "--name",
-            mock_vault["att_name"],
-            "--output",
-            str(out_dir),
+            "--attach",
+            f"{mock_vault['att_name']}:@{out_dir}",
             "--keep",
             "--",
             sys.executable,
@@ -87,6 +90,9 @@ def test_run_with_attachment_output_dir_keeps_file(isolated_env, mock_vault):
     assert r["rc"] == 0
     written = out_dir / mock_vault["att_name"]
     assert written.read_bytes() == mock_vault["att_bytes"]
+    assert not written.is_symlink()
+    if os.name != "nt":
+        assert (written.stat().st_mode & 0o777) == 0o600
 
 
 def test_run_propagates_child_exit_code(isolated_env, mock_vault):
@@ -185,7 +191,7 @@ def test_run_default_inherits_parent_vars(isolated_env, mock_vault, monkeypatch)
     assert open(outfile).read() == "1"
 
 
-def test_run_clean_env_composes_with_password_and_name(
+def test_run_clean_env_composes_with_password_and_attach(
     isolated_env, mock_vault, monkeypatch
 ):
     monkeypatch.setenv("PARENT_LEAK", "leaky")
@@ -198,8 +204,8 @@ def test_run_clean_env_composes_with_password_and_name(
             cfg,
             "--clean-env",
             "--password",
-            "--name",
-            mock_vault["att_name"],
+            "--attach",
+            f"{mock_vault['att_name']}:KPIN_FILE",
             "--",
             sys.executable,
             "-c",
@@ -364,34 +370,34 @@ def test_run_attach_multi_materializes_and_cleans_up(isolated_env, mock_vault):
     assert not list(Path(tempfile.gettempdir()).glob("kpin-*"))
 
 
-def test_run_attach_with_name_both_set(isolated_env, mock_vault):
+def test_run_removed_name_and_output_flags_rejected(isolated_env, mock_vault):
     cfg = str(mock_vault["home"] / "cfg.json")
-    outfile = str(mock_vault["home"] / "attach_name.out")
-    r = run_cli(
+    r_name = run_cli(
+        ["run", "--config", cfg, "--name", mock_vault["att_name"], "--", "echo", "hi"]
+    )
+    assert r_name["rc"] == 2
+    assert "--name" in r_name["err"]
+
+    r_out = run_cli(
         [
             "run",
             "--config",
             cfg,
-            "--name",
-            mock_vault["att_name"],
-            "--attach",
-            f"{mock_vault['att_name2']}:KPIN_PEM",
+            "--output",
+            str(mock_vault["home"] / "out"),
             "--",
-            sys.executable,
-            "-c",
-            f"import os; open({outfile!r},'w').write('|'.join(["
-            f"'1' if os.environ.get('KPIN_FILE') else '0',"
-            f"'1' if os.environ.get('KPIN_PEM') else '0']))",
+            "echo",
+            "hi",
         ]
     )
-    assert r["rc"] == 0
-    assert open(outfile).read() == "1|1"
-    assert not list(Path(tempfile.gettempdir()).glob("kpin-*"))
+    assert r_out["rc"] == 2
+    assert "--output" in r_out["err"]
 
 
 def test_run_attach_keep_persists_temp_files(isolated_env, mock_vault):
     cfg = str(mock_vault["home"] / "cfg.json")
     outfile = str(mock_vault["home"] / "attach_keep.out")
+    dest = mock_vault["home"] / "kept_dir" / "custom.pem"
     r = run_cli(
         [
             "run",
@@ -399,6 +405,8 @@ def test_run_attach_keep_persists_temp_files(isolated_env, mock_vault):
             cfg,
             "--attach",
             f"{mock_vault['att_name']}:KPIN_JSON",
+            "--attach",
+            f"{mock_vault['att_name2']}:@{dest}",
             "--keep",
             "--",
             sys.executable,
@@ -412,12 +420,18 @@ def test_run_attach_keep_persists_temp_files(isolated_env, mock_vault):
         assert Path(kept).name.startswith("kpin-")
         assert Path(kept).exists()
         assert Path(kept).read_bytes() == mock_vault["att_bytes"]
+        assert dest.exists()
+        assert not dest.is_symlink()
+        assert dest.read_bytes() == mock_vault["att_bytes2"]
+        if os.name != "nt":
+            assert (Path(kept).stat().st_mode & 0o777) == 0o600
+            assert (dest.stat().st_mode & 0o777) == 0o600
     finally:
         if os.path.exists(kept):
             os.unlink(kept)
 
 
-def test_run_attach_invalid_specs(isolated_env, mock_vault, monkeypatch):
+def test_run_attach_invalid_specs(isolated_env, mock_vault):
     cfg = str(mock_vault["home"] / "cfg.json")
     bad_specs = [
         "no-colon",
@@ -425,6 +439,11 @@ def test_run_attach_invalid_specs(isolated_env, mock_vault, monkeypatch):
         ":VAR",
         "name:",
         "name:1BAD",
+        "name:FOO\n",
+        "name:@",
+        "name:@   ",
+        ":@/tmp/x",
+        "name:@bad\x00path",
     ]
     for spec in bad_specs:
         r = run_cli(["run", "--config", cfg, "--attach", spec, "--", "echo", "hi"])
@@ -452,8 +471,73 @@ def test_run_attach_duplicate_var_rejected(isolated_env, mock_vault):
     assert "Duplicate env var" in r["err"]
 
 
-def test_run_attach_with_output_rejected(isolated_env, mock_vault):
+def test_run_attach_dest_exact_path_0600_regular_file_and_cleans_up(
+    isolated_env, mock_vault
+):
     cfg = str(mock_vault["home"] / "cfg.json")
+    dest = mock_vault["home"] / "nested" / "sub" / "service-account.json"
+    probe = mock_vault["home"] / "dest_exact.out"
+    r = run_cli(
+        [
+            "run",
+            "--config",
+            cfg,
+            "--attach",
+            f"{mock_vault['att_name']}:@{dest}",
+            "--",
+            sys.executable,
+            "-c",
+            "import os, pathlib; "
+            f"p = pathlib.Path({str(dest)!r}); "
+            f"mode = (p.stat().st_mode & 0o777) if os.name != 'nt' else 0o600; "
+            f"open({str(probe)!r}, 'wb').write(p.read_bytes() + b'|' + (b'0' if p.is_symlink() else b'1') + b'|' + oct(mode).encode())",
+        ]
+    )
+    assert r["rc"] == 0
+    assert probe.read_bytes() == mock_vault["att_bytes"] + b"|1|" + oct(0o600).encode()
+    assert not dest.exists()
+    assert not dest.is_symlink()
+
+
+def test_run_attach_dest_dir_trailing_slash_dotted_and_existing_dir(
+    isolated_env, mock_vault
+):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    dotted_dir = mock_vault["home"] / "dir.v1"
+    existing_dir = mock_vault["home"] / "existing_dir"
+    existing_dir.mkdir()
+    target1 = dotted_dir / mock_vault["att_name"]
+    target2 = existing_dir / mock_vault["att_name2"]
+    probe = mock_vault["home"] / "dest_dirs.out"
+
+    r = run_cli(
+        [
+            "run",
+            "--config",
+            cfg,
+            "--attach",
+            f"{mock_vault['att_name']}:@{dotted_dir}/",
+            "--attach",
+            f"{mock_vault['att_name2']}:@{existing_dir}",
+            "--",
+            sys.executable,
+            "-c",
+            "import pathlib; "
+            f"b1 = pathlib.Path({str(target1)!r}).read_bytes(); "
+            f"b2 = pathlib.Path({str(target2)!r}).read_bytes(); "
+            f"open({str(probe)!r}, 'wb').write(b1 + b'||' + b2)",
+        ]
+    )
+    assert r["rc"] == 0
+    assert probe.read_bytes() == mock_vault["att_bytes"] + b"||" + mock_vault["att_bytes2"]
+    assert not target1.exists()
+    assert not target2.exists()
+
+
+def test_run_attach_var_and_dest_together_cleans_up(isolated_env, mock_vault):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    dest = mock_vault["home"] / "combined" / "cert.pem"
+    probe = mock_vault["home"] / "combined.out"
     r = run_cli(
         [
             "run",
@@ -461,21 +545,162 @@ def test_run_attach_with_output_rejected(isolated_env, mock_vault):
             cfg,
             "--attach",
             f"{mock_vault['att_name']}:KPIN_JSON",
-            "--output",
-            str(mock_vault["home"] / "out"),
+            "--attach",
+            f"{mock_vault['att_name2']}:@{dest}",
+            "--",
+            sys.executable,
+            "-c",
+            "import os, pathlib; "
+            f"j = pathlib.Path(os.environ['KPIN_JSON']).read_bytes(); "
+            f"p = pathlib.Path({str(dest)!r}).read_bytes(); "
+            f"open({str(probe)!r}, 'wb').write(j + b'||' + p)",
+        ]
+    )
+    assert r["rc"] == 0
+    assert probe.read_bytes() == mock_vault["att_bytes"] + b"||" + mock_vault["att_bytes2"]
+    assert not dest.exists()
+    assert not list(Path(tempfile.gettempdir()).glob("kpin-*"))
+
+
+def test_run_attach_dest_refuses_existing_regular_file(isolated_env, mock_vault):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    existing = mock_vault["home"] / "do-not-touch.json"
+    existing.write_bytes(b"KEEP_ME")
+    r = run_cli(
+        [
+            "run",
+            "--config",
+            cfg,
+            "--attach",
+            f"{mock_vault['att_name']}:@{existing}",
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        ]
+    )
+    assert r["rc"] == 1
+    assert "Refusing to overwrite" in r["err"]
+    assert existing.exists()
+    assert existing.read_bytes() == b"KEEP_ME"
+
+    r_ancestor = run_cli(
+        [
+            "run",
+            "--config",
+            cfg,
+            "--attach",
+            f"{mock_vault['att_name']}:@{existing}/child.json",
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        ]
+    )
+    assert r_ancestor["rc"] == 1
+    assert "Could not write attachment" in r_ancestor["err"]
+    assert existing.read_bytes() == b"KEEP_ME"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
+def test_run_attach_dest_refuses_symlinks(isolated_env, mock_vault):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    real_target = mock_vault["home"] / "real.txt"
+    real_target.write_bytes(b"ORIGINAL")
+    valid_link = mock_vault["home"] / "valid-link.json"
+    valid_link.symlink_to(real_target)
+    dangling_link = mock_vault["home"] / "dangling-link.json"
+    dangling_link.symlink_to(mock_vault["home"] / "nonexistent-target.json")
+
+    for link in (valid_link, dangling_link):
+        r = run_cli(
+            [
+                "run",
+                "--config",
+                cfg,
+                "--attach",
+                f"{mock_vault['att_name']}:@{link}",
+                "--",
+                sys.executable,
+                "-c",
+                "pass",
+            ]
+        )
+        assert r["rc"] == 1
+        assert "Refusing to overwrite" in r["err"]
+        assert link.is_symlink()
+    assert real_target.read_bytes() == b"ORIGINAL"
+
+
+def test_run_attach_prevalidation_prevents_partial_temp_leak(isolated_env, mock_vault):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    existing = mock_vault["home"] / "conflict.pem"
+    existing.write_bytes(b"PREEXISTING")
+    r = run_cli(
+        [
+            "run",
+            "--config",
+            cfg,
+            "--attach",
+            f"{mock_vault['att_name']}:KPIN_JSON",
+            "--attach",
+            f"{mock_vault['att_name2']}:@{existing}",
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        ]
+    )
+    assert r["rc"] == 1
+    assert "Refusing to overwrite" in r["err"]
+    assert existing.read_bytes() == b"PREEXISTING"
+    assert not list(Path(tempfile.gettempdir()).glob("kpin-*"))
+
+
+def test_run_attach_duplicate_dest_rejected(isolated_env, mock_vault):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    out_dir = mock_vault["home"] / "dupdir"
+
+    r1 = run_cli(
+        [
+            "run",
+            "--config",
+            cfg,
+            "--attach",
+            f"{mock_vault['att_name']}:@dupdir/out.json",
+            "--attach",
+            f"{mock_vault['att_name2']}:@./dupdir/out.json",
             "--",
             "echo",
             "hi",
         ]
     )
-    assert r["rc"] == 1
-    assert "--output" in r["err"]
+    assert r1["rc"] == 1
+    assert "Duplicate destination" in r1["err"]
+
+    r2 = run_cli(
+        [
+            "run",
+            "--config",
+            cfg,
+            "--attach",
+            f"{mock_vault['att_name']}:@{out_dir}/",
+            "--attach",
+            f"{mock_vault['att_name2']}:@{out_dir / mock_vault['att_name']}",
+            "--",
+            "echo",
+            "hi",
+        ]
+    )
+    assert r2["rc"] == 1
+    assert "Duplicate destination" in r2["err"]
 
 
 def test_run_attach_composes_with_clean_env(isolated_env, mock_vault, monkeypatch):
     monkeypatch.setenv("PARENT_LEAK", "leaky")
     cfg = str(mock_vault["home"] / "cfg.json")
     outfile = str(mock_vault["home"] / "attach_clean.out")
+    dest = mock_vault["home"] / "clean_dest" / "cert.pem"
     r = run_cli(
         [
             "run",
@@ -484,14 +709,101 @@ def test_run_attach_composes_with_clean_env(isolated_env, mock_vault, monkeypatc
             "--clean-env",
             "--attach",
             f"{mock_vault['att_name']}:KPIN_JSON",
+            "--attach",
+            f"{mock_vault['att_name2']}:@{dest}",
             "--",
             sys.executable,
             "-c",
-            f"import os; open({outfile!r},'w').write('|'.join(["
+            f"import os, pathlib; open({outfile!r},'w').write('|'.join(["
             f"'1' if os.environ.get('PARENT_LEAK') is None else '0',"
             f"'1' if os.environ.get('KPIN_JSON') else '0',"
+            f"'1' if pathlib.Path({str(dest)!r}).read_bytes() == {mock_vault['att_bytes2']!r} else '0',"
             f"'1' if os.environ.get('MOCK_SECRET') == 'MOCK_VAL' else '0']))",
         ]
     )
     assert r["rc"] == 0
-    assert open(outfile).read() == "1|1|1"
+    assert open(outfile).read() == "1|1|1|1"
+    assert not dest.exists()
+
+
+def _wait_for_marker(marker: Path, timeout: float = 5.0) -> str:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if marker.exists():
+            return marker.read_text(encoding="utf-8").strip()
+        time.sleep(0.05)
+    raise AssertionError(f"Timed out waiting for child ready marker: {marker}")
+
+
+def _run_signal_test(mock_vault, sig: int, keep: bool = False):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    dest_file = mock_vault["home"] / "sig_dest" / "cert.pem"
+    marker = mock_vault["home"] / "ready.marker"
+    marker_tmp = mock_vault["home"] / "ready.marker.tmp"
+    child_code = (
+        "import os, pathlib, time; "
+        f"pathlib.Path({str(marker_tmp)!r}).write_text(os.environ['KPIN_JSON'], encoding='utf-8'); "
+        f"os.replace({str(marker_tmp)!r}, {str(marker)!r}); "
+        "time.sleep(30)"
+    )
+    cmd = [
+        sys.executable,
+        "-m",
+        "kpin",
+        "run",
+        "--config",
+        cfg,
+        "--attach",
+        f"{mock_vault['att_name']}:KPIN_JSON",
+        "--attach",
+        f"{mock_vault['att_name2']}:@{dest_file}",
+    ]
+    if keep:
+        cmd.append("--keep")
+    cmd += ["--", sys.executable, "-c", child_code]
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        preexec_fn=(lambda: signal.signal(sig, signal.SIG_DFL)) if os.name != "nt" else None,
+    )
+    temp_path = None
+    try:
+        temp_path = Path(_wait_for_marker(marker))
+        assert temp_path.exists()
+        assert dest_file.exists()
+        proc.send_signal(sig)
+        rc = proc.wait(timeout=5)
+        assert rc == 128 + sig
+        if keep:
+            assert temp_path.exists()
+            assert dest_file.exists()
+        else:
+            assert not temp_path.exists()
+            assert not dest_file.exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        if keep and temp_path is not None and temp_path.exists():
+            temp_path.unlink()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX SIGTERM handling")
+def test_run_sigterm_cleans_up_temp_and_dest(isolated_env, mock_vault):
+    _run_signal_test(mock_vault, signal.SIGTERM, keep=False)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="POSIX SIGHUP required")
+def test_run_sighup_cleans_up_temp_and_dest(isolated_env, mock_vault):
+    _run_signal_test(mock_vault, signal.SIGHUP, keep=False)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX SIGTERM handling")
+def test_run_sigterm_with_keep_preserves_files(isolated_env, mock_vault):
+    _run_signal_test(mock_vault, signal.SIGTERM, keep=True)

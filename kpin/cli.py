@@ -22,9 +22,11 @@ import getpass
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from argparse import Namespace
 from dataclasses import dataclass
 from pathlib import Path
@@ -352,7 +354,7 @@ def _entry(kp, config: ProjectConfig, entry_name: str | None = None):
 
 
 def _safe_attachment_name(name: str) -> str:
-    """Stored names are joined to --output DIR, so they must be plain basenames."""
+    """Stored names are joined to --output DIR or --attach NAME:@DIR, so they must be plain basenames."""
     bad = (
         not name
         or name in (".", "..")
@@ -637,14 +639,20 @@ def cmd_add(args) -> int:
     raise KpinError(f"Unknown add target: {args.kind}")
 
 
-def _output_path(output: str, filename: str) -> Path:
+def _resolve_output_path(output: str, filename: str) -> Path:
     out = Path(output).expanduser()
+    trailing_sep = output.endswith("/") or (os.sep != "/" and output.endswith(os.sep))
     if (
         out.is_dir()
-        or str(out).endswith(os.sep)
-        or (out.suffix == "" and not _exists(out))
+        or trailing_sep
+        or (out.suffix == "" and not _exists(out) and not out.is_symlink())
     ):
         out = out / _safe_attachment_name(filename)
+    return out
+
+
+def _output_path(output: str, filename: str) -> Path:
+    out = _resolve_output_path(output, filename)
     out.parent.mkdir(parents=True, exist_ok=True)
     return out
 
@@ -723,28 +731,42 @@ def _clean_env(config: ProjectConfig) -> dict[str, str]:
     return env
 
 
-def _parse_attach(spec: str) -> tuple[str, str]:
-    """Parse an --attach NAME:VAR spec.
+@dataclass(frozen=True)
+class _AttachSpec:
+    name: str
+    kind: str  # "var" or "dest"
+    target: str  # env var name or raw DEST string
 
-    Returns (name, var). Raises KpinError with a clear message on bad input.
-    """
+
+def _parse_attach(spec: str) -> _AttachSpec:
+    """Parse an --attach NAME:VAR or NAME:@DEST spec."""
     if ":" not in spec:
         raise KpinError(
-            f"Invalid --attach '{spec}': expected NAME:VAR "
-            "(attachment filename, colon, env var name)"
+            f"Invalid --attach '{spec}': expected NAME:VAR or NAME:@DEST"
         )
     name, _, rest = spec.partition(":")
-    if ":" in rest:
-        raise KpinError(f"Invalid --attach '{spec}': too many ':' (expected NAME:VAR)")
     if not name:
         raise KpinError(f"Invalid --attach '{spec}': missing attachment name")
     if not rest:
-        raise KpinError(f"Invalid --attach '{spec}': missing env var name")
-    if not re.match(r"[A-Za-z_][A-Za-z0-9_]*$", rest):
+        raise KpinError(
+            f"Invalid --attach '{spec}': missing target (expected VAR or @DEST)"
+        )
+    if rest.startswith("@"):
+        dest = rest[1:]
+        if not dest or not dest.strip() or "\x00" in dest:
+            raise KpinError(
+                f"Invalid --attach '{spec}': missing or invalid destination path after '@'"
+            )
+        return _AttachSpec(name=name, kind="dest", target=dest)
+    if ":" in rest:
+        raise KpinError(
+            f"Invalid --attach '{spec}': too many ':' (expected NAME:VAR or NAME:@DEST)"
+        )
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", rest):
         raise KpinError(
             f"Invalid --attach '{spec}': '{rest}' is not a valid env var name"
         )
-    return name, rest
+    return _AttachSpec(name=name, kind="var", target=rest)
 
 
 def _materialize(attachment) -> str:
@@ -752,6 +774,37 @@ def _materialize(attachment) -> str:
     with tempfile.NamedTemporaryFile(delete=False, prefix="kpin-") as fh:
         fh.write(attachment.binary)
         return fh.name
+
+
+def _materialize_at(attachment, dest: Path) -> str:
+    """Write an attachment directly as a 0600 regular file at dest, refusing existing targets."""
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise KpinError(
+            f"Could not write attachment '{attachment.filename}' to '{dest}': {exc}"
+        ) from None
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(dest), flags, 0o600)
+    except FileExistsError:
+        raise KpinError(
+            f"Refusing to overwrite existing path '{dest}' for --attach"
+        ) from None
+    except OSError as exc:
+        raise KpinError(
+            f"Could not write attachment '{attachment.filename}' to '{dest}': {exc}"
+        ) from None
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(attachment.binary)
+    except BaseException:
+        try:
+            os.unlink(str(dest))
+        except OSError:
+            pass
+        raise
+    return str(dest)
 
 
 def cmd_run(args) -> int:
@@ -764,24 +817,33 @@ def cmd_run(args) -> int:
         print("Missing command to run", file=sys.stderr)
         return 1
 
-    if args.attach and args.output:
-        print(
-            "--output is not compatible with --attach "
-            "(a single --output can't address multiple files); use --keep to persist temp files",
-            file=sys.stderr,
-        )
-        return 1
-
     attaches = [_parse_attach(spec) for spec in args.attach or []]
     vars_seen: set[str] = set()
-    if args.name:
-        vars_seen.add("KPIN_FILE")
-    for name, var in attaches:
-        if var in vars_seen:
-            raise KpinError(
-                f"Duplicate env var '{var}' in --attach (would silently overwrite)"
-            )
-        vars_seen.add(var)
+    dests_seen: set[str] = set()
+    resolved: list[tuple[_AttachSpec, object, Path | None]] = []
+    for spec in attaches:
+        attachment = _attachment(entry, spec.name)
+        if spec.kind == "var":
+            if spec.target in vars_seen:
+                raise KpinError(
+                    f"Duplicate env var '{spec.target}' in --attach (would silently overwrite)"
+                )
+            vars_seen.add(spec.target)
+            resolved.append((spec, attachment, None))
+        else:
+            dest_path = _resolve_output_path(spec.target, attachment.filename)
+            if dest_path.is_symlink() or _exists(dest_path):
+                raise KpinError(
+                    f"Refusing to overwrite existing path '{dest_path}' for --attach "
+                    "(remove it first or choose a different destination)"
+                )
+            norm_dest = os.path.normcase(str(dest_path.resolve()))
+            if norm_dest in dests_seen:
+                raise KpinError(
+                    f"Duplicate destination path '{dest_path}' in --attach (would silently overwrite)"
+                )
+            dests_seen.add(norm_dest)
+            resolved.append((spec, attachment, dest_path))
 
     env = _clean_env(config) if args.clean_env else dict(os.environ)
     for prop in entry.custom_properties:
@@ -790,33 +852,71 @@ def cmd_run(args) -> int:
     if args.password:
         env["KPIN_PASSWORD"] = entry.password or ""
 
-    temp_paths: list[str] = []
-    try:
-        if args.name:
-            attachment = _attachment(entry, args.name)
-            if args.output:
-                out = _output_path(args.output, attachment.filename)
-                out.write_bytes(attachment.binary)
-                out.chmod(0o600)
-                path = str(out)
-            else:
-                path = _materialize(attachment)
-                temp_paths.append(path)
-            env["KPIN_FILE"] = path
-        for name, var in attaches:
-            attachment = _attachment(entry, name)
-            path = _materialize(attachment)
-            temp_paths.append(path)
-            env[var] = path
+    proc: subprocess.Popen | None = None
+    received_signal: int | None = None
+    forwarded_signal = False
+    prev_handlers: dict[int, object] = {}
+    materialized_paths: list[str] = []
 
-        return subprocess.call(command, env=env)
+    def _on_signal(signum: int, _frame) -> None:
+        nonlocal received_signal, forwarded_signal
+        if received_signal is None:
+            received_signal = signum
+        if proc is not None and proc.poll() is None:
+            forwarded_signal = True
+            try:
+                proc.send_signal(signum)
+            except OSError:
+                pass
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            signals_to_handle = [signal.SIGTERM]
+            sighup = getattr(signal, "SIGHUP", None)
+            if sighup is not None:
+                signals_to_handle.append(sighup)
+            for sig in signals_to_handle:
+                if signal.getsignal(sig) != signal.SIG_IGN:
+                    prev_handlers[sig] = signal.signal(sig, _on_signal)
+
+        for spec, attachment, dest_path in resolved:
+            if received_signal is not None:
+                return 128 + received_signal
+            if spec.kind == "var":
+                path = _materialize(attachment)
+                materialized_paths.append(path)
+                env[spec.target] = path
+            else:
+                assert dest_path is not None
+                path = _materialize_at(attachment, dest_path)
+                materialized_paths.append(path)
+
+        if received_signal is not None:
+            return 128 + received_signal
+
+        proc = subprocess.Popen(command, env=env)
+        if received_signal is not None and not forwarded_signal:
+            forwarded_signal = True
+            try:
+                proc.send_signal(received_signal)
+            except OSError:
+                pass
+        rc = proc.wait()
+        if received_signal is not None:
+            return 128 + received_signal
+        return rc
     finally:
-        if not args.keep:
-            for path in temp_paths:
-                try:
-                    os.unlink(path)
-                except FileNotFoundError:
-                    pass
+        try:
+            if not args.keep:
+                for path in materialized_paths:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+        finally:
+            for sig, prev in prev_handlers.items():
+                if prev is not None:
+                    signal.signal(sig, prev)
 
 
 def _strip_sep(command: list[str]) -> list[str]:
@@ -1082,7 +1182,26 @@ _LIST_KINDS = {
     "attach": "attachments",
     "attachment": "attachments",
     "attachments": "attachments",
+    "all": "all",
 }
+
+
+def _print_entry_summary(entry) -> None:
+    """Print an entry's title, password presence, and attribute/attachment names."""
+    print(entry.title or "")
+    print(f"  password: {'set' if entry.password else 'unset'}")
+    props = sorted(entry.custom_properties, key=lambda s: (s.lower(), s))
+    if props:
+        print("  attributes:")
+        for prop in props:
+            print(f"    {prop}")
+    attachments = sorted(
+        entry.attachments, key=lambda a: (a.filename.lower(), a.filename)
+    )
+    if attachments:
+        print("  attachments:")
+        for attachment in attachments:
+            print(f"    {attachment.filename}")
 
 
 def cmd_list(args) -> int:
@@ -1095,6 +1214,22 @@ def cmd_list(args) -> int:
         for entry in kp.entries:
             if not _is_trashed(kp, entry):
                 print(entry.title)
+        return 0
+
+    if kind == "all":
+        if args.entry is not None:
+            entries = [_entry(kp, config, args.entry)]
+        else:
+            entries = sorted(
+                (e for e in kp.entries if not _is_trashed(kp, e)),
+                key=lambda e: (
+                    e.title != config.entry,
+                    (e.title or "").lower(),
+                    e.title or "",
+                ),
+            )
+        for entry in entries:
+            _print_entry_summary(entry)
         return 0
 
     entry = _entry(kp, config, args.entry)
@@ -1508,6 +1643,7 @@ def build_parser() -> argparse.ArgumentParser:
             "attach",
             "attachment",
             "attachments",
+            "all",
         ],
         help="what to list (default: entries)",
     )
@@ -1592,20 +1728,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("run", help="run a command with secrets injected")
     common(p)
     p.add_argument(
-        "--name",
-        help="also materialize this attachment as $KPIN_FILE (exact stored filename)",
-    )
-    p.add_argument(
         "--attach",
         action="append",
-        metavar="NAME:VAR",
-        help="materialize attachment NAME and expose its path as $VAR (repeatable)",
+        metavar="NAME:VAR|@DEST",
+        help="materialize attachment NAME as a temp file ($VAR) or directly at DEST (repeatable)",
     )
     p.add_argument(
-        "--output",
-        help="write the materialized attachment here (dir keeps stored name, or exact path)",
+        "--keep", action="store_true", help="keep materialized attachment files on exit"
     )
-    p.add_argument("--keep", action="store_true", help="keep the materialized file")
     p.add_argument(
         "--clean-env",
         action="store_true",

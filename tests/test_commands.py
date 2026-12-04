@@ -389,6 +389,76 @@ def test_list_attachments_named_entry(isolated_env, mock_vault):
     assert r["out"].strip() == ""
 
 
+def test_list_all_full_vault_and_no_secret_values(isolated_env, mock_vault):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    assert run_cli(["add", "entry", "alpha", "--config", cfg])["rc"] == 0
+    assert run_cli(["add", "entry", "empty_entry", "--config", cfg])["rc"] == 0
+    assert run_cli(["add", "entry", "trashed_entry", "--config", cfg])["rc"] == 0
+    assert run_cli(["rm", "entry", "trashed_entry", "--config", cfg])["rc"] == 0
+
+    r = run_cli(["list", "all", "--config", cfg])
+    assert r["rc"] == 0
+    r_alias = run_cli(["ls", "all", "--config", cfg])
+    assert r_alias["rc"] == 0
+    assert r_alias["out"] == r["out"]
+
+    expected = "\n".join(
+        [
+            mock_vault["entry"],
+            "  password: set",
+            "  attributes:",
+            "    MOCK_EMPTY",
+            "    MOCK_SECRET",
+            "    MOCK_TOKEN",
+            "  attachments:",
+            f"    {mock_vault['att_name']}",
+            f"    {mock_vault['att_name2']}",
+            "alpha",
+            "  password: unset",
+            "empty_entry",
+            "  password: unset",
+            mock_vault["other"],
+            "  password: set",
+            "  attributes:",
+            "    MOCK_OTHER",
+            "",
+        ]
+    )
+    assert r["out"] == expected
+    assert "trashed_entry" not in r["out"]
+    for secret in (
+        "placeholder",
+        "MOCK_VAL",
+        "tok-12345",
+        "OTHER_VAL",
+        "BEGIN CERT",
+        '"client"',
+    ):
+        assert secret not in r["out"]
+        assert secret not in r["err"]
+
+
+def test_list_all_scoped_to_single_entry(isolated_env, mock_vault):
+    cfg = str(mock_vault["home"] / "cfg.json")
+    r = run_cli(["list", "all", "--entry", mock_vault["other"], "--config", cfg])
+    assert r["rc"] == 0
+    assert r["out"] == "\n".join(
+        [
+            mock_vault["other"],
+            "  password: set",
+            "  attributes:",
+            "    MOCK_OTHER",
+            "",
+        ]
+    )
+
+    r_missing = run_cli(["list", "all", "--entry", "nonexistent", "--config", cfg])
+    assert r_missing["rc"] == 1
+
+    r_empty = run_cli(["list", "all", "--entry", "", "--config", cfg])
+    assert r_empty["rc"] == 1
+
+
 def test_get_attribute_from_named_entry(isolated_env, mock_vault):
     cfg = str(mock_vault["home"] / "cfg.json")
     r = run_cli(
@@ -489,8 +559,8 @@ def test_set_attachment_to_specific_entry(isolated_env, mock_vault):
             "run",
             "--config",
             other_cfg,
-            "--name",
-            "data.txt",
+            "--attach",
+            "data.txt:KPIN_FILE",
             "--",
             sys.executable,
             "-c",

@@ -81,20 +81,21 @@ kpin add attachment keystore.jks
 kpin add attachment google-services.json
 ```
 
-`kpin run --name server.pem -- ./start.sh` (your command) writes the attachment to a `0600` temp file, sets `$KPIN_FILE`, and deletes it when the child exits unless you pass `--keep`. `--name server.pem --output DIR` writes to your own path instead and leaves it there.
+Use repeatable `--attach` to materialize attachments for the child process. Two target forms are supported:
 
-For several files, use repeatable `--attach NAME:VAR`:
+- `--attach NAME:VAR` writes attachment `NAME` to a `0600` temp file and sets `$VAR` to its path.
+- `--attach NAME:@DEST` writes attachment `NAME` directly as a `0600` regular file at `DEST` (`@DIR/`, an existing directory, or an extensionless non-existing path uses `DIR/<NAME>`, matching `get attachment --output`; otherwise `DEST` is the exact file path, creating parent directories as needed). If `DEST` already exists or is a symlink, `kpin` refuses to overwrite it.
 
 ```bash
 kpin run \
   --attach keystore.jks:KPIN_KEYSTORE \
-  --attach google-services.json:KPIN_GS \
+  --attach google-services.json:@android/app/ \
   -- ./gradlew assembleDebug
 ```
 
 `./gradlew assembleDebug` is your build command.
 
-Each attachment gets its own `0600` temp file and variable; all are removed on exit unless `--keep`. `--output` is not compatible with `--attach`. `kpin get attachment NAME --output DIR|PATH` extracts a copy and refuses to write raw bytes to an interactive terminal without `--output`.
+All materialized files (both `$VAR` temp files and `@DEST` files) are deleted when the child exits — including on `SIGTERM` or `SIGHUP` — unless you pass `--keep`. For persistent extraction outside `kpin run`, use `kpin get attachment NAME --output DIR|PATH` (refuses to write raw bytes to an interactive terminal without `--output`).
 
 ## Everyday commands & agent safety
 
@@ -107,7 +108,7 @@ Each attachment gets its own `0600` temp file and variable; all are removed on e
 | `kpin add attachment PATH` | Attach a file | Human |
 | `kpin add entry TITLE` | Create a named entry | Human |
 | `kpin run -- CMD` | Inject secrets and files | **Yes** |
-| `kpin list [NOUN]` | List names only | **Yes** |
+| `kpin list [NOUN\|all]` | List names (`all` shows entry → password set/unset, attributes, attachments) | **Yes** |
 | `kpin validate [KEY...]` | Check secrets | **Yes** |
 | `kpin get` / `kpin env` | Print values | **Never** |
 
@@ -115,7 +116,7 @@ Use `kpin help` for tasks, `kpin --help` for commands, and `kpin <command> --hel
 
 Operations are `<verb> <noun>` over `entry`, `attribute`, `attachment` and `password`. Positionals precede flags. `add attribute` upserts and prints `Added`, `Replaced`, or `Unchanged`; `add entry` is create-only. Values are never positional. `rm entry` uses the Recycle Bin (`--purge` deletes permanently). Aliases: `ls`, `remove`/`del`, `rename` (for `mv`), `attr`, `attach`, `pw`.
 
-Exit codes: `0` success, `1` error or missing secret, `2` usage error; `kpin run` returns the child's code. In scripts, put `--` before a child command with its own flags (`kpin run -- pytest -q`), and run `kpin validate` first to catch a missing secret. Outside a `.kpin` tree, use `--config`, `$KPIN_CONFIG`, or `--project`.
+Exit codes: `0` success, `1` error or missing secret, `2` usage error; `kpin run` returns the child's code (or `128 + signum` on `SIGTERM`/`SIGHUP`). In scripts, put `--` before a child command with its own flags (`kpin run -- pytest -q`), and run `kpin validate` first to catch a missing secret. Outside a `.kpin` tree, use `--config`, `$KPIN_CONFIG`, or `--project`.
 
 ## Clean environments & auditing
 
