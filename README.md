@@ -21,7 +21,7 @@ kpin --version
 ```
 
 ```text
-kpin 0.4.1
+kpin 0.4.2
 ```
 
 Requires Python 3.9+ and `uv` (pykeepass is installed automatically; Linux and macOS tested in CI, Windows untested). No GUI is needed: the vault is a standard KDBX 4 file, so any KeePass-compatible client opens it (KeePassXC, KeePass 2.x, MacPass, KeePassDX, Strongbox).
@@ -164,11 +164,12 @@ To move specific entries between separate vaults (or onto a server without synci
 
 ```bash
 kpin export /tmp/prod.kdbx --entry prod
+kpin export /tmp/dev-backend.kdbx --entry dev --attr DB_URL --attach service-account.json
 scp /tmp/prod.kdbx server:/tmp/prod.kdbx
 ssh server 'kpin import /tmp/prod.kdbx --project myapp && rm /tmp/prod.kdbx'
 ```
 
-`kpin import` creates missing entries and upserts password, attributes (including protected flags), and attachments non-destructively (preserving extra target items; use `--dry-run` to preview or `--as TITLE` to rename a single imported entry). Entry metadata outside `kpin`'s model (`username`, `URL`, `notes`, `tags`, and history) is not transferred.
+`kpin import` creates missing entries and upserts password, attributes (including protected flags), and attachments non-destructively (preserving extra target items; use `--dry-run` to preview or `--as TITLE` to rename a single imported entry). On either `export` or `import`, pass repeatable `--attr KEY`, `--attach NAME`, and/or `--password` to transfer only specific items from a single entry — omitting `--password` with `--attr`/`--attach` keeps the target entry's existing password untouched. Entry metadata outside `kpin`'s model (`username`, `URL`, `notes`, `tags`, and history) is not transferred.
 
 To report a security vulnerability, see [SECURITY.md](SECURITY.md).
 

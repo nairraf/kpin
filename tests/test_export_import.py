@@ -468,3 +468,359 @@ def test_import_rejects_duplicate_target_entries_attachments_and_broken_binary(
     assert r_ctrl["rc"] == 1
     assert "Invalid characters" in r_ctrl["err"]
     assert "\x7f" not in r_ctrl["out"] + r_ctrl["err"]
+
+
+def _make_dev_source_and_target(tmp_path: Path):
+    src = _make_target_vault(tmp_path, name="src_dev")
+    kp_s = PyKeePass(str(src["db"]), keyfile=str(src["keyfile"]))
+    e_s = kp_s.add_entry(kp_s.root_group, "dev", username="", password="src-dev-pw")
+    e_s.set_custom_property("BACKEND_KEY", "backend-secret", protect=True)
+    e_s.set_custom_property("FLUTTER_API", "flutter-secret")
+    e_s.add_attachment(kp_s.add_binary(b'{"sa":1}'), "service-account.json")
+    e_s.add_attachment(kp_s.add_binary(b'{"gs":2}'), "google-services.json")
+    kp_s.add_entry(kp_s.root_group, "other", username="", password="other-pw")
+    kp_s.save()
+
+    dst = _make_target_vault(tmp_path, name="dst_dev")
+    kp_d = PyKeePass(str(dst["db"]), keyfile=str(dst["keyfile"]))
+    e_d = kp_d.add_entry(kp_d.root_group, "dev", username="", password="dst-keep-pw")
+    e_d.set_custom_property("BACKEND_KEY", "old-backend")
+    e_d.set_custom_property("SERVER_ONLY", "keep-server")
+    e_d.add_attachment(kp_d.add_binary(b"local"), "local.json")
+    kp_d.save()
+    return src, dst
+
+
+def test_export_selective_attr_attach_omits_password_and_preserves_target(
+    isolated_env, tmp_path, monkeypatch
+):
+    src, dst = _make_dev_source_and_target(tmp_path)
+    bundle = tmp_path / "partial.kdbx"
+
+    _mock_prompts(monkeypatch, ["transfer-pw", "transfer-pw"])
+    r_exp = run_cli(
+        [
+            "export",
+            str(bundle),
+            "--config",
+            src["cfg"],
+            "--entry",
+            "dev",
+            "--attr",
+            "BACKEND_KEY",
+            "--attr",
+            "BACKEND_KEY",  # duplicate deduplicated
+            "--attach",
+            "service-account.json",
+            "--attach",
+            "service-account.json",  # duplicate deduplicated
+        ],
+        stdin_tty=True,
+    )
+    assert r_exp["rc"] == 0, r_exp["err"]
+    assert "Exported 1 entry (1 attribute, 1 attachment)" in r_exp["out"]
+    for secret in ("src-dev-pw", "backend-secret", "flutter-secret", "transfer-pw"):
+        assert secret not in r_exp["out"] and secret not in r_exp["err"]
+
+    kp_b = PyKeePass(str(bundle), password="transfer-pw")
+    assert [e.title for e in kp_b.entries] == ["dev"]
+    b_entry = kp_b.entries[0]
+    assert (b_entry.password or "") == ""
+    assert "kpin:omit-password" in (b_entry.tags or [])
+    assert list(b_entry.custom_properties.keys()) == ["BACKEND_KEY"]
+    assert b_entry.is_custom_property_protected("BACKEND_KEY") is True
+    assert [a.filename for a in b_entry.attachments] == ["service-account.json"]
+
+    # Dry-run selective import leaves target untouched and omits password changes
+    dst_bytes_before = dst["db"].read_bytes()
+    _mock_prompts(monkeypatch, ["transfer-pw"])
+    r_dry = run_cli(
+        ["import", str(bundle), "--config", dst["cfg"], "--attr", "BACKEND_KEY", "--dry-run"],
+        stdin_tty=True,
+    )
+    assert r_dry["rc"] == 0, r_dry["err"]
+    assert "[dry-run] Replaced BACKEND_KEY on 'dev'" in r_dry["out"]
+    assert "service-account.json" not in r_dry["out"]
+    assert "password" not in r_dry["out"].lower()
+    assert dst["db"].read_bytes() == dst_bytes_before
+
+    # Import into existing entry without flags: preserves target password and unrelated items
+    _mock_prompts(monkeypatch, ["transfer-pw"])
+    r_imp = run_cli(["import", str(bundle), "--config", dst["cfg"]], stdin_tty=True)
+    assert r_imp["rc"] == 0, r_imp["err"]
+    assert "Cleared password" not in r_imp["out"]
+    assert "Set password" not in r_imp["out"]
+    assert "Replaced BACKEND_KEY on 'dev'" in r_imp["out"]
+    assert "Attached service-account.json to 'dev'" in r_imp["out"]
+
+    kp_d = PyKeePass(str(dst["db"]), keyfile=str(dst["keyfile"]))
+    d_entry = kp_d.find_entries(title="dev", first=True)
+    assert d_entry.password == "dst-keep-pw"
+    assert d_entry.get_custom_property("BACKEND_KEY") == "backend-secret"
+    assert d_entry.is_custom_property_protected("BACKEND_KEY") is True
+    assert d_entry.get_custom_property("SERVER_ONLY") == "keep-server"
+    assert "FLUTTER_API" not in d_entry.custom_properties
+    assert sorted(a.filename for a in d_entry.attachments) == [
+        "local.json",
+        "service-account.json",
+    ]
+    assert "kpin:omit-password" not in (d_entry.tags or [])
+
+    # Re-import partial bundle: zero changes, no password noise
+    _mock_prompts(monkeypatch, ["transfer-pw"])
+    r_imp2 = run_cli(["import", str(bundle), "--config", dst["cfg"]], stdin_tty=True)
+    assert r_imp2["rc"] == 0
+    assert "Unchanged BACKEND_KEY on 'dev'" in r_imp2["out"]
+    assert "Unchanged attachment service-account.json on 'dev'" in r_imp2["out"]
+    assert "password" not in r_imp2["out"].lower()
+
+    # Import into a brand new entry via --as: created with empty password and no tags
+    _mock_prompts(monkeypatch, ["transfer-pw"])
+    r_new = run_cli(
+        ["import", str(bundle), "--config", dst["cfg"], "--as", "server-dev"],
+        stdin_tty=True,
+    )
+    assert r_new["rc"] == 0, r_new["err"]
+    assert "Created entry 'server-dev'" in r_new["out"]
+    assert "Set password" not in r_new["out"]
+    kp_d2 = PyKeePass(str(dst["db"]), keyfile=str(dst["keyfile"]))
+    new_entry = kp_d2.find_entries(title="server-dev", first=True)
+    assert (new_entry.password or "") == ""
+    assert "kpin:omit-password" not in (new_entry.tags or [])
+    assert new_entry.get_custom_property("BACKEND_KEY") == "backend-secret"
+
+
+def test_export_selective_with_password_and_password_only(
+    isolated_env, tmp_path, monkeypatch
+):
+    src, dst = _make_dev_source_and_target(tmp_path)
+    pw_bundle = tmp_path / "pw_only.kdbx"
+
+    _mock_prompts(monkeypatch, ["pw1", "pw1"])
+    r_exp = run_cli(
+        ["export", str(pw_bundle), "--config", src["cfg"], "--entry", "dev", "--password"],
+        stdin_tty=True,
+    )
+    assert r_exp["rc"] == 0, r_exp["err"]
+    assert "Exported 1 entry (0 attributes, 0 attachments)" in r_exp["out"]
+
+    kp_b = PyKeePass(str(pw_bundle), password="pw1")
+    assert kp_b.entries[0].password == "src-dev-pw"
+    assert "kpin:omit-password" not in (kp_b.entries[0].tags or [])
+    assert kp_b.entries[0].custom_properties == {}
+    assert kp_b.entries[0].attachments == []
+
+    _mock_prompts(monkeypatch, ["pw1"])
+    r_imp = run_cli(["import", str(pw_bundle), "--config", dst["cfg"]], stdin_tty=True)
+    assert r_imp["rc"] == 0, r_imp["err"]
+    assert "Set password on 'dev'" in r_imp["out"]
+
+    kp_d = PyKeePass(str(dst["db"]), keyfile=str(dst["keyfile"]))
+    d_entry = kp_d.find_entries(title="dev", first=True)
+    assert d_entry.password == "src-dev-pw"
+    assert d_entry.get_custom_property("BACKEND_KEY") == "old-backend"
+    assert d_entry.get_custom_property("SERVER_ONLY") == "keep-server"
+
+
+def test_import_selective_pulls_from_full_bundle(
+    isolated_env, tmp_path, monkeypatch
+):
+    src, dst = _make_dev_source_and_target(tmp_path)
+    full_bundle = tmp_path / "full.kdbx"
+
+    _mock_prompts(monkeypatch, ["pw1", "pw1"])
+    r_exp = run_cli(
+        ["export", str(full_bundle), "--config", src["cfg"], "--all-entries"],
+        stdin_tty=True,
+    )
+    assert r_exp["rc"] == 0, r_exp["err"]
+
+    # Pull only BACKEND_KEY + service-account.json from 'dev' (skipping password and FLUTTER_API)
+    _mock_prompts(monkeypatch, ["pw1"])
+    r_imp = run_cli(
+        [
+            "import",
+            str(full_bundle),
+            "--config",
+            dst["cfg"],
+            "--entry",
+            "dev",
+            "--attr",
+            "BACKEND_KEY",
+            "--attach",
+            "service-account.json",
+        ],
+        stdin_tty=True,
+    )
+    assert r_imp["rc"] == 0, r_imp["err"]
+    assert "Set password" not in r_imp["out"]
+    assert "FLUTTER_API" not in r_imp["out"]
+    assert "google-services.json" not in r_imp["out"]
+    assert "Replaced BACKEND_KEY on 'dev'" in r_imp["out"]
+    assert "Attached service-account.json to 'dev'" in r_imp["out"]
+
+    kp_d = PyKeePass(str(dst["db"]), keyfile=str(dst["keyfile"]))
+    d_entry = kp_d.find_entries(title="dev", first=True)
+    assert d_entry.password == "dst-keep-pw"
+    assert d_entry.get_custom_property("BACKEND_KEY") == "backend-secret"
+    assert "FLUTTER_API" not in d_entry.custom_properties
+    assert [a.filename for a in d_entry.attachments] == [
+        "local.json",
+        "service-account.json",
+    ]
+
+    # Now pull only password explicitly from full bundle
+    _mock_prompts(monkeypatch, ["pw1"])
+    r_pw = run_cli(
+        ["import", str(full_bundle), "--config", dst["cfg"], "--entry", "dev", "--password"],
+        stdin_tty=True,
+    )
+    assert r_pw["rc"] == 0, r_pw["err"]
+    assert "Set password on 'dev'" in r_pw["out"]
+    assert PyKeePass(str(dst["db"]), keyfile=str(dst["keyfile"])).find_entries(
+        title="dev", first=True
+    ).password == "src-dev-pw"
+
+
+def test_selective_export_and_import_error_guards(
+    isolated_env, tmp_path, monkeypatch
+):
+    src, dst = _make_dev_source_and_target(tmp_path)
+    out = tmp_path / "never.kdbx"
+
+    # Export: --all-entries or multi --entry rejected with selective flags (before prompting)
+    _mock_prompts(monkeypatch, [])
+    r1 = run_cli(
+        ["export", str(out), "--config", src["cfg"], "--all-entries", "--attr", "BACKEND_KEY"],
+        stdin_tty=True,
+    )
+    assert r1["rc"] == 1 and "single entry" in r1["err"]
+
+    r2 = run_cli(
+        [
+            "export",
+            str(out),
+            "--config",
+            src["cfg"],
+            "--entry",
+            "dev",
+            "--entry",
+            "other",
+            "--attach",
+            "service-account.json",
+        ],
+        stdin_tty=True,
+    )
+    assert r2["rc"] == 1 and "single entry" in r2["err"]
+
+    # Export: empty --attr or unsafe --attach rejected before prompting
+    r3 = run_cli(
+        ["export", str(out), "--config", src["cfg"], "--entry", "dev", "--attr", "  "],
+        stdin_tty=True,
+    )
+    assert r3["rc"] == 1 and "Empty attribute" in r3["err"]
+
+    r4 = run_cli(
+        ["export", str(out), "--config", src["cfg"], "--entry", "dev", "--attach", "../bad"],
+        stdin_tty=True,
+    )
+    assert r4["rc"] == 1 and "Unsafe attachment name" in r4["err"]
+
+    # Export: missing --attr / --attach fails fast before prompt/write
+    r5 = run_cli(
+        ["export", str(out), "--config", src["cfg"], "--entry", "dev", "--attr", "MISSING"],
+        stdin_tty=True,
+    )
+    assert r5["rc"] == 1 and "Attribute 'MISSING' not found" in r5["err"]
+
+    r6 = run_cli(
+        ["export", str(out), "--config", src["cfg"], "--entry", "dev", "--attach", "nope.bin"],
+        stdin_tty=True,
+    )
+    assert r6["rc"] == 1 and "Attachment 'nope.bin' not found" in r6["err"]
+    assert not out.exists()
+
+    # Build a 2-entry full bundle and a 1-entry omitted-password bundle
+    full = tmp_path / "full2.kdbx"
+    _mock_prompts(monkeypatch, ["pw1", "pw1"])
+    assert run_cli(["export", str(full), "--config", src["cfg"], "--all-entries"], stdin_tty=True)["rc"] == 0
+
+    partial = tmp_path / "partial1.kdbx"
+    _mock_prompts(monkeypatch, ["pw1", "pw1"])
+    assert (
+        run_cli(
+            ["export", str(partial), "--config", src["cfg"], "--entry", "dev", "--attr", "BACKEND_KEY"],
+            stdin_tty=True,
+        )["rc"]
+        == 0
+    )
+
+    dst_before = dst["db"].read_bytes()
+
+    # Import: multi --entry with selective flag rejected before prompting
+    _mock_prompts(monkeypatch, [])
+    r7 = run_cli(
+        ["import", str(full), "--config", dst["cfg"], "--entry", "dev", "--entry", "other", "--attr", "BACKEND_KEY"],
+        stdin_tty=True,
+    )
+    assert r7["rc"] == 1 and "single entry" in r7["err"]
+
+    # Import: multi-entry bundle without --entry + selective flag rejected cleanly
+    _mock_prompts(monkeypatch, ["pw1"])
+    r8 = run_cli(
+        ["import", str(full), "--config", dst["cfg"], "--attr", "BACKEND_KEY"],
+        stdin_tty=True,
+    )
+    assert r8["rc"] == 1 and "single entry" in r8["err"]
+
+    # Import: --password on bundle exported without password rejected cleanly
+    _mock_prompts(monkeypatch, ["pw1"])
+    r9 = run_cli(
+        ["import", str(partial), "--config", dst["cfg"], "--password"],
+        stdin_tty=True,
+    )
+    assert r9["rc"] == 1 and "does not contain a password" in r9["err"]
+
+    # Import: missing --attr / --attach rejected cleanly
+    _mock_prompts(monkeypatch, ["pw1"])
+    r10 = run_cli(
+        ["import", str(partial), "--config", dst["cfg"], "--attr", "FLUTTER_API"],
+        stdin_tty=True,
+    )
+    assert r10["rc"] == 1 and "Attribute 'FLUTTER_API' not found" in r10["err"]
+
+    _mock_prompts(monkeypatch, ["pw1"])
+    r11 = run_cli(
+        ["import", str(full), "--config", dst["cfg"], "--entry", "dev", "--attach", "missing.json"],
+        stdin_tty=True,
+    )
+    assert r11["rc"] == 1 and "Attachment 'missing.json' not found" in r11["err"]
+
+    # Surrogate / control chars in --attr rejected cleanly before prompt
+    _mock_prompts(monkeypatch, [])
+    r12 = run_cli(
+        ["export", str(out), "--config", src["cfg"], "--entry", "dev", "--attr", "BAD\ud800KEY"],
+        stdin_tty=True,
+    )
+    assert r12["rc"] == 1 and "valid UTF-8" in r12["err"]
+
+    r13 = run_cli(
+        ["export", str(out), "--config", src["cfg"], "--entry", "dev", "--attr", "BAD\x00KEY"],
+        stdin_tty=True,
+    )
+    assert r13["rc"] == 1 and "Invalid characters" in r13["err"]
+
+    # Control characters in third-party bundle attribute key rejected before target mutation
+    bad_attr_bundle = tmp_path / "bad_attr.kdbx"
+    kp_bad_attr = create_database(str(bad_attr_bundle), password="pw1")
+    eb = kp_bad_attr.add_entry(kp_bad_attr.root_group, "dev", username="", password="p")
+    eb.set_custom_property("BAD\x7fKEY", "val")
+    kp_bad_attr.save()
+    _mock_prompts(monkeypatch, ["pw1"])
+    r14 = run_cli(
+        ["import", str(bad_attr_bundle), "--config", dst["cfg"]],
+        stdin_tty=True,
+    )
+    assert r14["rc"] == 1 and "Invalid characters" in r14["err"]
+
+    assert dst["db"].read_bytes() == dst_before
