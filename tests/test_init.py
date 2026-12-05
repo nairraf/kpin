@@ -1,5 +1,9 @@
 import json
 
+import json
+import os
+
+import pytest
 from tests.helpers import run_cli
 
 
@@ -90,3 +94,40 @@ def test_init_reuses_existing_vault_on_confirm(
     local = proj / ".kpin"
     assert local.exists()
     assert json.loads(local.read_text())["db"] == str(mock_vault["db"])
+
+
+def test_init_reuses_registered_vault_when_default_files_exist(isolated_env, mock_vault):
+    """Regression: default ~/.kpin/<name>.kdbx existing must not shadow `if name in reg`."""
+    d1 = mock_vault["home"] / "d1"
+    d1.mkdir()
+    assert run_cli(["init", "--project", "dup_ok"], cwd=str(d1))["rc"] == 0
+
+    d2 = mock_vault["home"] / "d2"
+    d2.mkdir()
+    r = run_cli(["init", "--project", "dup_ok"], cwd=str(d2), input="y\n")
+    assert r["rc"] == 0, r["err"]
+    assert "Linked to existing vault" in r["out"]
+    assert (d2 / ".kpin").is_file()
+
+
+def test_init_refuses_preexisting_local_kpin_before_creating_vault(isolated_env, mock_vault):
+    d = mock_vault["home"] / "has_kpin"
+    d.mkdir()
+    (d / ".kpin").write_text('{"name": "other"}')
+    r = run_cli(["init", "--project", "brand_new"], cwd=str(d))
+    assert r["rc"] == 1
+    assert "Refusing to overwrite" in r["err"]
+    assert not (mock_vault["home"] / ".kpin" / "brand_new.kdbx").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
+def test_init_refuses_dangling_kpin_symlink_before_creating_vault(isolated_env, mock_vault):
+    d = mock_vault["home"] / "sym_kpin"
+    d.mkdir()
+    target = mock_vault["home"] / "should_not_exist"
+    (d / ".kpin").symlink_to(target)
+    r = run_cli(["init", "--project", "sym_new"], cwd=str(d))
+    assert r["rc"] == 1
+    assert "symlink" in r["err"]
+    assert not target.exists()
+    assert not (mock_vault["home"] / ".kpin" / "sym_new.kdbx").exists()
