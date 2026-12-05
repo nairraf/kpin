@@ -2150,6 +2150,91 @@ def _validate_entry_attachments(entry) -> list[tuple[str, bytes]]:
     return items
 
 
+_OMIT_PASSWORD_TAG = "kpin:omit-password"
+
+
+def _validate_attr_key(key: str, source: str = "--attr") -> str:
+    if not key or not key.strip():
+        raise KpinError(f"Empty attribute name: {source} needs a key")
+    _encodable(key)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in key):
+        raise KpinError(f"Invalid characters in {source} attribute key")
+    return key
+
+
+def _parse_item_filters(
+    args,
+) -> tuple[list[str] | None, list[str] | None, bool, bool]:
+    """Validate and deduplicate --attr, --attach, and --password filters."""
+    raw_attrs = getattr(args, "attrs", None)
+    attrs: list[str] | None = None
+    if raw_attrs:
+        seen_attrs: set[str] = set()
+        attrs = []
+        for raw in raw_attrs:
+            key = _validate_attr_key(raw, "--attr")
+            if key not in seen_attrs:
+                seen_attrs.add(key)
+                attrs.append(key)
+
+    raw_attaches = getattr(args, "attaches", None)
+    attaches: list[str] | None = None
+    if raw_attaches:
+        seen_attaches: set[str] = set()
+        attaches = []
+        for raw in raw_attaches:
+            name = _safe_attachment_name(raw)
+            if name not in seen_attaches:
+                seen_attaches.add(name)
+                attaches.append(name)
+
+    include_pw = bool(getattr(args, "password", False))
+    selective = attrs is not None or attaches is not None or include_pw
+    return attrs, attaches, include_pw, selective
+
+
+def _select_entry_payload(
+    entry,
+    attrs: list[str] | None,
+    attaches: list[str] | None,
+    selective: bool,
+) -> tuple[list[tuple[str, str, bool]], list[tuple[str, bytes]]]:
+    """Return selected attributes and attachments, failing fast on missing items."""
+    entry_title = entry.title or ""
+    if attrs is not None:
+        missing = [key for key in attrs if key not in entry.custom_properties]
+        if missing:
+            raise KpinError(
+                f"Attribute '{missing[0]}' not found on entry '{entry_title}'"
+            )
+        prop_names = attrs
+    elif selective:
+        prop_names = []
+    else:
+        prop_names = list(entry.custom_properties)
+
+    props = [
+        (
+            prop,
+            entry.get_custom_property(prop) or "",
+            entry.is_custom_property_protected(prop),
+        )
+        for prop in prop_names
+    ]
+
+    if attaches is not None:
+        attachments = [
+            (name, _read_attachment_bytes(_attachment(entry, name), entry_title))
+            for name in attaches
+        ]
+    elif selective:
+        attachments = []
+    else:
+        attachments = _validate_entry_attachments(entry)
+
+    return props, attachments
+
+
 def _live_entries_unique(kp, label: str) -> list:
     entries = [e for e in kp.entries if not _is_trashed(kp, e)]
     counts: dict[str, int] = {}
@@ -2225,8 +2310,16 @@ def cmd_export(args) -> int:
     if args.all_entries and args.entries:
         raise KpinError("Give either --entry or --all-entries, not both")
 
+    attrs, attaches, include_pw, selective = _parse_item_filters(args)
     out = _validate_export_output(args.output, args.force)
     requested_titles = _dedupe_titles(args.entries) if args.entries else None
+    if selective and (
+        args.all_entries
+        or (requested_titles is not None and len(requested_titles) != 1)
+    ):
+        raise KpinError(
+            "--attr, --attach, and --password can only be used when exporting a single entry"
+        )
     if not _stdin_is_tty():
         raise KpinError(
             "Export requires an interactive terminal to prompt for a bundle passphrase"
@@ -2245,25 +2338,30 @@ def cmd_export(args) -> int:
     else:
         selected = [_entry(kp, config, None)]
 
-    prepared = [(src, _validate_entry_attachments(src)) for src in selected]
+    prepared = [
+        (src, *_select_entry_payload(src, attrs, attaches, selective))
+        for src in selected
+    ]
     passphrase = _encodable(_prompt_secret("Bundle passphrase"))
 
     from pykeepass import create_database
 
     bundle = create_database(io.BytesIO(), password=passphrase)
     bundle.database_name = "kpin-export"
+    omit_pw = selective and not include_pw
     attr_count = 0
     att_count = 0
-    for src, attachments in prepared:
+    for src, props, attachments in prepared:
+        dst_pw = "" if omit_pw else (src.password or "")
         dst = bundle.add_entry(
-            bundle.root_group, src.title, username="", password=src.password or ""
+            bundle.root_group,
+            src.title,
+            username="",
+            password=dst_pw,
+            tags=[_OMIT_PASSWORD_TAG] if omit_pw else None,
         )
-        for prop in src.custom_properties:
-            dst.set_custom_property(
-                prop,
-                src.get_custom_property(prop) or "",
-                protect=src.is_custom_property_protected(prop),
-            )
+        for prop, val, protect in props:
+            dst.set_custom_property(prop, val, protect=protect)
             attr_count += 1
         for name, data in attachments:
             bin_id = bundle.add_binary(data)
@@ -2323,11 +2421,16 @@ def cmd_import(args) -> int:
     if not _is_file(bundle_path):
         raise KpinError(f"Bundle not found: {bundle_path}")
 
+    attrs, attaches, include_pw, selective = _parse_item_filters(args)
     requested_titles = _dedupe_titles(args.entries) if args.entries else None
     if args.as_name is not None:
         _validate_entry_title(args.as_name, "--as")
         if requested_titles is not None and len(requested_titles) != 1:
             raise KpinError("--as can only be used when importing a single entry")
+    if selective and requested_titles is not None and len(requested_titles) != 1:
+        raise KpinError(
+            "--attr, --attach, and --password can only be used when importing a single entry"
+        )
 
     if not _stdin_is_tty():
         raise KpinError(
@@ -2344,16 +2447,35 @@ def cmd_import(args) -> int:
     selected = _select_bundle_entries(bundle, bundle_path, requested_titles)
     if args.as_name is not None and len(selected) != 1:
         raise KpinError("--as can only be used when importing a single entry")
+    if selective and len(selected) != 1:
+        raise KpinError(
+            "--attr, --attach, and --password can only be used when importing a single entry"
+        )
 
-    plan: list[tuple[object, str, object | None, list[tuple[str, bytes]]]] = []
+    plan: list[
+        tuple[
+            object,
+            str,
+            object | None,
+            bool,
+            list[tuple[str, str, bool]],
+            list[tuple[str, bytes]],
+        ]
+    ] = []
     seen_targets: set[str] = set()
     for src in selected:
-        attachments = _validate_entry_attachments(src)
-        target_title = (
-            _validate_entry_title(src.title or "", "bundle entry")
-            if args.as_name is None
-            else args.as_name
-        )
+        src_title = _validate_entry_title(src.title or "", "bundle entry")
+        target_title = src_title if args.as_name is None else args.as_name
+        src_omit_pw = any(t.strip() == _OMIT_PASSWORD_TAG for t in (src.tags or []))
+        if include_pw and src_omit_pw:
+            raise KpinError(
+                f"Bundle entry '{src_title}' does not contain a password "
+                f"(export with --password to include it)"
+            )
+        props, attachments = _select_entry_payload(src, attrs, attaches, selective)
+        for prop, _, _ in props:
+            _validate_attr_key(prop, "bundle")
+        omit_pw = src_omit_pw or (selective and not include_pw)
         if target_title in seen_targets:
             raise KpinError(f"Duplicate target entry title '{target_title}'")
         seen_targets.add(target_title)
@@ -2371,15 +2493,15 @@ def cmd_import(args) -> int:
                     )
                 if matches:
                     _read_attachment_bytes(matches[0], target_title)
-        plan.append((src, target_title, dst_existing, attachments))
+        plan.append((src, target_title, dst_existing, omit_pw, props, attachments))
 
     prefix = "[dry-run] " if args.dry_run else ""
     changed = False
     lines: list[str] = []
 
-    for src, target_title, dst, attachments in plan:
+    for src, target_title, dst, omit_pw, props, attachments in plan:
         is_new = dst is None
-        src_pw = src.password or ""
+        src_pw = "" if omit_pw else (src.password or "")
 
         if is_new:
             changed = True
@@ -2388,9 +2510,9 @@ def cmd_import(args) -> int:
                 dst = kp.add_entry(
                     kp.root_group, target_title, username="", password=src_pw
                 )
-            if src_pw:
+            if not omit_pw and src_pw:
                 lines.append(f"{prefix}Set password on '{target_title}'")
-        else:
+        elif not omit_pw:
             dst_pw = dst.password or ""
             if src_pw == dst_pw:
                 lines.append(f"{prefix}Password unchanged on '{target_title}'")
@@ -2401,9 +2523,7 @@ def cmd_import(args) -> int:
                 verb = "Cleared" if not src_pw else "Set"
                 lines.append(f"{prefix}{verb} password on '{target_title}'")
 
-        for prop in src.custom_properties:
-            src_val = src.get_custom_property(prop) or ""
-            src_prot = src.is_custom_property_protected(prop)
+        for prop, src_val, src_prot in props:
             existed = False if is_new else (prop in dst.custom_properties)
             if existed and (dst.get_custom_property(prop) or "") == src_val:
                 lines.append(f"{prefix}Unchanged {prop} on '{target_title}'")
@@ -2913,6 +3033,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     common(hist, entry=False, suppress_default=True)
 
+    def item_filters(target, verb: str, pw_action: str) -> None:
+        target.add_argument(
+            "--attr",
+            dest="attrs",
+            action="append",
+            metavar="KEY",
+            help=(
+                f"attribute key to {verb} (repeatable; single entry only; "
+                f"{pw_action} password unless --password)"
+            ),
+        )
+        target.add_argument(
+            "--attach",
+            dest="attaches",
+            action="append",
+            metavar="NAME",
+            help=(
+                f"attachment filename to {verb} (repeatable; single entry only; "
+                f"{pw_action} password unless --password)"
+            ),
+        )
+        target.add_argument(
+            "--password",
+            action="store_true",
+            help=(
+                f"{verb} entry password when using --attr/--attach, "
+                f"or {verb} only the password"
+            ),
+        )
+
     p = add_cmd(
         sub,
         "export",
@@ -2932,6 +3082,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="export all live entries in the vault",
     )
+    item_filters(p, "export", "omits")
     p.add_argument(
         "--force", action="store_true", help="overwrite an existing output file"
     )
@@ -2957,6 +3108,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="TITLE",
         help="destination entry title (only valid when importing a single entry)",
     )
+    item_filters(p, "import", "skips")
     p.add_argument(
         "--dry-run",
         action="store_true",
