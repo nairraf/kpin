@@ -371,15 +371,19 @@ def test_scan_audit_silent_still_hides_skip(isolated_env, mock_vault, monkeypatc
     assert "OK: vault database present" in quiet["out"]
 
 
-def test_scan_usage_errors_not_masked(isolated_env):
+def test_scan_usage_errors_not_masked(isolated_env, write_registry):
+    write_registry()
     r = run_cli(["scan", "bogus"])
     assert r["rc"] == 2 and "invalid choice" in r["err"]
     r = run_cli(["scan", "--silent"])
     assert r["rc"] == 2 and "unrecognized arguments" in r["err"]
-    r = run_cli(["scan", "--project", "mock"])
-    assert r["rc"] == 2 and "invalid choice" in r["err"]
-    r = run_cli(["scan", "--config", str(isolated_env["cfg_file"])])
-    assert r["rc"] == 2 and "invalid choice" in r["err"]
+    r = run_cli(["scan", "--project", "mock", "--silent"])
+    assert r["rc"] == 2 and "unrecognized arguments" in r["err"]
+    # --project and --config work directly on bare `scan` (defaults to audit)
+    r_proj = run_cli(["scan", "--project", "mock"])
+    assert r_proj["rc"] == 0 and "OK: vault unlocks" in r_proj["out"]
+    r_cfg = run_cli(["scan", "--config", str(isolated_env["cfg_file"])])
+    assert r_cfg["rc"] == 0 and "OK: vault unlocks" in r_cfg["out"]
     r = run_cli(["scan", "history", "--silent"])
     assert r["rc"] == 2 and "unrecognized arguments" in r["err"]
     r = run_cli(["scan", "--silent", "history"])
@@ -396,3 +400,152 @@ def test_scan_history_unaffected_by_scan_defaults(isolated_env, monkeypatch):
     assert "WARN" in r["out"]
     assert "leaked-val" not in r["out"]
     assert "kpin add attribute API_KEY ***" in r["out"]
+
+
+def test_scan_audit_verifies_unlock_entry_and_registry(
+    isolated_env, write_registry, mock_vault, tmp_path
+):
+    write_registry()
+    cfg = _write_cfg(isolated_env, mock_vault)
+    r_ok = run_cli(["scan", "audit", "--config", str(cfg), "--silent"])
+    assert r_ok["rc"] == 0
+    assert "OK: vault unlocks with keyfile" in r_ok["out"]
+    assert "OK: entry 'default' found" in r_ok["out"]
+    assert "OK: project 'mock' registered" in r_ok["out"]
+
+    # Missing entry fails
+    bad_entry_cfg = mock_vault["home"] / "bad_entry.json"
+    bad_entry_cfg.write_text(
+        json.dumps(
+            {
+                "name": "mock",
+                "db": str(mock_vault["db"]),
+                "keyfile": str(mock_vault["keyfile"]),
+                "entry": "missing_entry",
+            }
+        )
+    )
+    r_missing = run_cli(["scan", "audit", "--config", str(bad_entry_cfg), "--silent"])
+    assert r_missing["rc"] == 1
+    assert "FAIL: entry 'missing_entry' not found" in r_missing["out"]
+
+    # Wrong keyfile fails unlock
+    bad_key = tmp_path / "bad.key"
+    bad_key.write_bytes(os.urandom(64))
+    bad_key.chmod(0o600)
+    bad_key_cfg = mock_vault["home"] / "bad_key.json"
+    bad_key_cfg.write_text(
+        json.dumps(
+            {
+                "name": "mock",
+                "db": str(mock_vault["db"]),
+                "keyfile": str(bad_key),
+                "entry": "default",
+            }
+        )
+    )
+    r_unlock = run_cli(["scan", "audit", "--config", str(bad_key_cfg), "--silent"])
+    assert r_unlock["rc"] == 1
+    assert "FAIL: vault cannot be unlocked with keyfile" in r_unlock["out"]
+
+    # Corrupt .kdbx fails unlock
+    corrupt_db = tmp_path / "corrupt.kdbx"
+    corrupt_db.write_bytes(b"corrupt")
+    corrupt_cfg = mock_vault["home"] / "corrupt.json"
+    corrupt_cfg.write_text(
+        json.dumps(
+            {
+                "name": "mock",
+                "db": str(corrupt_db),
+                "keyfile": str(mock_vault["keyfile"]),
+                "entry": "default",
+            }
+        )
+    )
+    r_corrupt = run_cli(["scan", "audit", "--config", str(corrupt_cfg), "--silent"])
+    assert r_corrupt["rc"] == 1
+    assert "FAIL: vault cannot be unlocked" in r_corrupt["out"]
+
+    # Recycle Bin entry fails
+    assert run_cli(["add", "entry", "trashed_e", "--config", str(cfg)])["rc"] == 0
+    assert run_cli(["rm", "entry", "trashed_e", "--config", str(cfg)])["rc"] == 0
+    trashed_cfg = mock_vault["home"] / "trashed.json"
+    trashed_cfg.write_text(
+        json.dumps(
+            {
+                "name": "mock",
+                "db": str(mock_vault["db"]),
+                "keyfile": str(mock_vault["keyfile"]),
+                "entry": "trashed_e",
+            }
+        )
+    )
+    r_tr = run_cli(["scan", "audit", "--config", str(trashed_cfg), "--silent"])
+    assert r_tr["rc"] == 1
+    assert "Recycle Bin" in r_tr["out"]
+
+    # Duplicate live entry fails
+    from pykeepass import PyKeePass
+
+    kp = PyKeePass(str(mock_vault["db"]), keyfile=str(mock_vault["keyfile"]))
+    kp.add_entry(kp.root_group, "dup_e", username="", password="")
+    kp.add_entry(kp.root_group, "dup_e", username="", password="", force_creation=True)
+    kp.save()
+    dup_cfg = mock_vault["home"] / "dup.json"
+    dup_cfg.write_text(
+        json.dumps(
+            {
+                "name": "mock",
+                "db": str(mock_vault["db"]),
+                "keyfile": str(mock_vault["keyfile"]),
+                "entry": "dup_e",
+            }
+        )
+    )
+    r_dup = run_cli(["scan", "audit", "--config", str(dup_cfg), "--silent"])
+    assert r_dup["rc"] == 1
+    assert "2 live entries" in r_dup["out"]
+
+    # Registry mismatch emits WARN with rc == 0
+    other_db = tmp_path / "other.kdbx"
+    other_db.write_bytes(mock_vault["db"].read_bytes())
+    mismatch_cfg = mock_vault["home"] / "mismatch.json"
+    mismatch_cfg.write_text(
+        json.dumps(
+            {
+                "name": "mock",
+                "db": str(other_db),
+                "keyfile": str(mock_vault["keyfile"]),
+                "entry": "default",
+            }
+        )
+    )
+    r_mm = run_cli(["scan", "audit", "--config", str(mismatch_cfg), "--silent"])
+    assert r_mm["rc"] == 0
+    assert "WARN: registry entry 'mock'" in r_mm["out"]
+
+
+def test_scan_audit_from_git_subdirectory_with_walked_up_kpin(
+    isolated_env, write_registry, mock_vault, monkeypatch
+):
+    write_registry()
+    project = mock_vault["home"] / "subrepo"
+    sub = project / "nested" / "dir"
+    sub.mkdir(parents=True)
+    (project / ".kpin").write_text(
+        json.dumps(
+            {
+                "name": "mock",
+                "db": str(mock_vault["db"]),
+                "keyfile": str(mock_vault["keyfile"]),
+                "entry": "default",
+            }
+        )
+    )
+    (project / ".gitignore").write_text(".kpin\n")
+    _init_git(project)
+    _git(project, "add", ".gitignore")
+    monkeypatch.chdir(sub)
+    r = run_cli(["scan", "audit", "--silent"])
+    assert r["rc"] == 0, r["out"]
+    assert ".kpin is gitignored" in r["out"]

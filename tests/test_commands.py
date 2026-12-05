@@ -300,7 +300,7 @@ def test_get_attachment_without_name_is_usage_error(isolated_env, mock_vault):
     cfg = str(mock_vault["home"] / "cfg.json")
     r = run_cli(["get", "attachment", "--config", cfg])
     assert r["rc"] == 2
-    assert "name" in r["err"]
+    assert "NAME" in r["err"]
 
 
 def test_get_attachment_missing_name(isolated_env, mock_vault):

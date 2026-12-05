@@ -9,9 +9,9 @@ Requires: Python 3.9+, pykeepass. A KeePass-compatible client (e.g.
 KeePassXC) is optional, for browsing or editing the vault.
 
 Config resolution order:
-  1. --config <path>
+  1. --config PATH
   2. $KPIN_CONFIG
-  3. --project NAME (registry)
+  3. --project PROJECT (registry)
   4. `.kpin` file found by walking up from CWD
 """
 
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import io
 import json
 import os
 import re
@@ -41,7 +42,7 @@ DEFAULT_SETTINGS = {
     "clean_env_extra": "",
 }
 
-SETTING_KEYS = tuple(DEFAULT_SETTINGS) + ("clean_env_extra",)
+SETTING_KEYS = tuple(DEFAULT_SETTINGS)
 
 # `run --clean-env` allowlist. Core vars every child needs; toolchain vars
 # are kept if set so Android/Flutter/Java builds work out of the box.
@@ -65,6 +66,23 @@ class KpinError(RuntimeError):
     pass
 
 
+class _HelpFormatter(argparse.RawDescriptionHelpFormatter):
+    """Layout hint for Python 3.10+/3.14 so wide subcommands stay on one line.
+
+    Python 3.9 wraps at its own column width and labels `optional arguments:`.
+    """
+
+    def __init__(self, prog: str, **kwargs):
+        kwargs.setdefault("max_help_position", 30)
+        super().__init__(prog, **kwargs)
+
+    def _format_args(self, action, default_metavar):
+        if action.nargs == argparse.PARSER and not getattr(action, "required", False):
+            get_metavar = self._metavar_formatter(action, default_metavar)
+            return "[%s] ..." % get_metavar(1)
+        return super()._format_args(action, default_metavar)
+
+
 class _StrictParser(argparse.ArgumentParser):
     """ArgumentParser that refuses abbreviated long options.
 
@@ -76,33 +94,73 @@ class _StrictParser(argparse.ArgumentParser):
 
     def __init__(self, **kwargs):
         kwargs.setdefault("allow_abbrev", False)
+        self._last_command: str | None = None
         super().__init__(**kwargs)
 
+    def parse_known_args(self, args=None, namespace=None):
+        if self.prog == "kpin":
+            self._last_command = None
+        ns, extras = super().parse_known_args(args, namespace)
+        if self.prog == "kpin":
+            self._last_command = getattr(ns, "command", None)
+        return ns, extras
+
     def error(self, message):
-        """Turn a rejected top-level verb into a redirect, never echoing args."""
+        """Redact potential secret values from parser errors on every subparser."""
         if self.prog == "kpin":
             match = re.search(r"invalid choice: '([^']+)'", message)
             if match:
                 hint = _COMMAND_HINTS.get(match.group(1))
                 if hint:
                     self.exit(2, f"{self.prog}: error: {hint}\n")
-            if message.startswith("unrecognized arguments:"):
-                # A stray non-flag token may be a secret the user meant as a
-                # value: redact it before it reaches stderr or a log.
-                extras = message.split(":", 1)[1].split()
-                shown = " ".join(
-                    token if token.startswith("-") else "***" for token in extras
-                )
-                # argparse cannot resume positionals after a flag, and values
-                # are not positional at all. Teach the two rules.
-                self.exit(
-                    2,
-                    f"{self.prog}: error: unrecognized arguments: {shown}\n"
-                    "hint: put positional arguments before the flags "
-                    "(kpin mv entry OLD NEW --force).\n"
+
+        if "invalid choice:" in message:
+            redacted = re.sub(
+                r"invalid choice: .*? \(choose from",
+                "invalid choice: '***' (choose from",
+                message,
+                count=1,
+                flags=re.DOTALL,
+            )
+            hint = ""
+            if self.prog == "kpin mv":
+                hint = "\nhint: put the <noun> before flags (e.g. kpin mv attribute OLD NEW --entry ENTRY)."
+            elif self.prog in ("kpin add", "kpin get", "kpin rm"):
+                hint = f"\nhint: put the <noun> before flags (e.g. {self.prog} attribute KEY --entry ENTRY)."
+            elif self.prog == "kpin list":
+                hint = "\nhint: choose entries, attributes, attachments, projects, trash, or all before flags (kpin list attributes --entry ENTRY)."
+            self.exit(2, f"{self.prog}: error: {redacted}{hint}\n")
+
+        if message.startswith("unrecognized arguments:"):
+            # A stray non-flag token or --flag=VALUE may hold a secret: redact before stderr/log.
+            extras = message.split(":", 1)[1].split()
+            shown = " ".join(
+                f"{t.split('=', 1)[0]}=***"
+                if (t.startswith("-") and "=" in t)
+                else (t if t.startswith("-") else "***")
+                for t in extras
+            )
+            hint = (
+                "hint: put positional arguments before the flags "
+                "(kpin mv entry OLD NEW --force).\n"
+            )
+            if self._last_command == "add" or self.prog.startswith("kpin add"):
+                hint += (
                     "      Values are not positional: use --value, --stdin, or omit "
-                    "it to be prompted.\n",
+                    "it to be prompted.\n"
                 )
+            self.exit(
+                2,
+                f"{self.prog}: error: unrecognized arguments: {shown}\n{hint}",
+            )
+
+        if "ignored explicit argument " in message:
+            message = re.sub(
+                r"ignored explicit argument .*",
+                "ignored explicit argument '***'",
+                message,
+                flags=re.DOTALL,
+            )
         super().error(message)
 
 
@@ -129,18 +187,24 @@ def config_file() -> Path:
 
 def _registry() -> dict:
     path = registry_file()
-    if path.exists():
+    if _exists(path):
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            raise KpinError(f"Invalid registry JSON: {path}")
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raise KpinError(f"Invalid registry JSON: {path}") from None
+        if not isinstance(data, dict):
+            raise KpinError(f"Registry must be a JSON object: {path}")
+        return data
     return {}
 
 
 def _save_registry(data: dict) -> None:
     path = registry_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except OSError as exc:
+        raise KpinError(f"Could not write registry '{path}': {exc}") from None
 
 
 def _settings() -> dict:
@@ -169,7 +233,7 @@ def _setting(key: str) -> str:
 def _confirm(prompt: str) -> bool:
     try:
         answer = input(prompt)
-    except EOFError:
+    except (EOFError, KeyboardInterrupt):
         return False
     return answer.strip().lower() in ("y", "yes")
 
@@ -183,6 +247,20 @@ def _find_local_file() -> Path | None:
     return None
 
 
+def _collapse_home(path: Path) -> str:
+    """Format an arbitrary file path using ~/... when under the user's home directory."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = Path(os.path.abspath(str(path)))
+    try:
+        home = Path.home().resolve()
+        rel = resolved.relative_to(home)
+        return f"~/{rel.as_posix()}" if rel != Path(".") else "~"
+    except (ValueError, RuntimeError, OSError):
+        return str(resolved)
+
+
 def _to_portable_path(raw_base: str, filename: str) -> str:
     """Format a base directory setting and filename preserving ~ when within user's home."""
     base = raw_base.strip()
@@ -191,8 +269,9 @@ def _to_portable_path(raw_base: str, filename: str) -> str:
     p = Path(base).expanduser()
     try:
         rel = p.resolve().relative_to(Path.home().resolve())
-        return f"~/{rel}/{filename}"
-    except (ValueError, RuntimeError):
+        prefix = f"~/{rel.as_posix()}" if rel != Path(".") else "~"
+        return f"{prefix}/{filename}"
+    except (ValueError, RuntimeError, OSError):
         return str(p / filename)
 
 
@@ -225,13 +304,43 @@ def _resolve_portable_path(raw: str) -> Path:
     return p
 
 
+def _read_kpin_json(path: Path, label: str = ".kpin") -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise KpinError(f"Invalid {label} JSON ({path}): {exc}") from None
+    if not isinstance(data, dict):
+        raise KpinError(f"{label} must be a JSON object: {path}")
+    return data
+
+
+def _write_kpin_json(path: Path, data: dict) -> None:
+    if _is_symlink(path):
+        raise KpinError(f"Refusing to write through symlink '{path}'")
+    if _is_dir(path):
+        raise KpinError(f"Refusing to overwrite directory '{path}'")
+    try:
+        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except OSError as exc:
+        raise KpinError(f"Could not write '{path}': {exc}") from None
+
+
+def _str_field(mapping: dict, key: str, source_label: str, default: str = "") -> str:
+    val = mapping.get(key)
+    if val is None:
+        return default
+    if not isinstance(val, str):
+        raise KpinError(f"Invalid '{key}' in {source_label}: expected a string")
+    return val
+
+
 def resolve_config(project: str | None, config_path: str | None) -> ProjectConfig:
     if config_path:
         p = _resolve_portable_path(config_path)
-        if not p.is_file():
+        if not _is_file(p):
             raise KpinError(f"Config file not found: {p}")
-        data = json.loads(p.read_text(encoding="utf-8"))
-        name = data.get("name", "local")
+        data = _read_kpin_json(p, "config")
+        name = _str_field(data, "name", str(p), default="local") or "local"
         return _build(name, data)
 
     if os.environ.get("KPIN_CONFIG"):
@@ -242,13 +351,17 @@ def resolve_config(project: str | None, config_path: str | None) -> ProjectConfi
     if project:
         reg = _registry()
         if project in reg:
-            return _build(project, reg[project])
+            entry_data = reg[project]
+            if not isinstance(entry_data, dict):
+                raise KpinError(f"Invalid registry entry for '{project}' in {registry_file()}")
+            return _build(project, entry_data)
         raise KpinError(f"Project '{project}' not in registry {registry_file()}")
 
     local = _find_local_file()
     if local:
-        data = json.loads(local.read_text(encoding="utf-8"))
-        return _build(data.get("name", local.parent.name), data)
+        data = _read_kpin_json(local)
+        name = _str_field(data, "name", str(local), default=local.parent.name) or local.parent.name
+        return _build(name, data)
 
     raise KpinError(
         "No vault configured. Run 'kpin init' in this directory or provide --project."
@@ -256,9 +369,11 @@ def resolve_config(project: str | None, config_path: str | None) -> ProjectConfi
 
 
 def _build(name: str, data: dict) -> ProjectConfig:
-    db = _resolve_portable_path(data.get("db", ""))
-    keyfile = _resolve_portable_path(data.get("keyfile", ""))
-    entry = data.get("entry", "default")
+    db_raw = _str_field(data, "db", f"config '{name}'")
+    kf_raw = _str_field(data, "keyfile", f"config '{name}'")
+    entry = _str_field(data, "entry", f"config '{name}'", default="default") or "default"
+    db = _resolve_portable_path(db_raw)
+    keyfile = _resolve_portable_path(kf_raw)
     extra = _parse_extra(data.get("clean_env_extra"))
     return ProjectConfig(
         name=name, db=db, keyfile=keyfile, entry=entry, clean_env_extra=extra
@@ -291,6 +406,13 @@ def _import_pykeepass() -> "module":
             "pykeepass is required. Install: pip install pykeepass"
         ) from None
     return PyKeePass
+
+
+def _save_db(kp, db_path: Path) -> None:
+    try:
+        kp.save()
+    except OSError as exc:
+        raise KpinError(f"Could not save vault '{db_path}': {exc}") from None
 
 
 def _open(config: ProjectConfig):
@@ -338,19 +460,27 @@ def _one(likewise: list, title: str, state: str = "live"):
     return likewise[0]
 
 
+def _check_live_entry(kp, entry_title: str, db_label: str, *, bin_hint: bool = True):
+    live = _titled(kp, entry_title, live=True)
+    if not live:
+        if _titled(kp, entry_title, live=False):
+            if bin_hint:
+                raise KpinError(
+                    f"Entry '{entry_title}' is in the KeePass Recycle Bin. Restore it with "
+                    f"'kpin restore {entry_title}', or create a new one: kpin add entry {entry_title}"
+                )
+            raise KpinError(
+                f"Entry '{entry_title}' is in the KeePass Recycle Bin in {db_label}"
+            )
+        raise KpinError(f"Entry '{entry_title}' not found in {db_label}")
+    return _one(live, entry_title)
+
+
 def _entry(kp, config: ProjectConfig, entry_name: str | None = None):
     if entry_name is not None and not entry_name.strip():
         raise KpinError("Empty entry name: --entry needs a title")
     title = config.entry if entry_name is None else entry_name
-    live = _titled(kp, title, live=True)
-    if not live:
-        if _titled(kp, title, live=False):
-            raise KpinError(
-                f"Entry '{title}' is in the KeePass Recycle Bin. Restore it in "
-                f"your KeePass client, or create a new one: kpin add entry {title}"
-            )
-        raise KpinError(f"Entry '{title}' not found in {config.db}")
-    return _one(live, title)
+    return _check_live_entry(kp, title, str(config.db), bin_hint=True)
 
 
 def _safe_attachment_name(name: str) -> str:
@@ -392,24 +522,73 @@ def _attachment(entry, name: str):
 # ---------------------------------------------------------------------------
 
 
-def cmd_init(args) -> int:
-    name = args.project or Path.cwd().name
-    vault_dir_setting = _setting("vault_dir")
-    key_dir_setting = _setting("key_dir")
-    data = {
-        "name": name,
-        "db": _to_portable_path(vault_dir_setting, f"{name}.kdbx"),
-        "keyfile": _to_portable_path(key_dir_setting, f"{name}.key"),
-        "entry": "default",
-    }
-    db, keyfile = Path(data["db"]).expanduser(), Path(data["keyfile"]).expanduser()
-    if _exists(db) or _exists(keyfile):
-        print(f"Vault already exists for '{name}' at {db}", file=sys.stderr)
-        return 1
+def _verify_vault_pair(db: Path, keyfile: Path, entry_title: str) -> None:
+    if not _is_file(db):
+        raise KpinError(f"Database not found: {db}")
+    if not _is_file(keyfile):
+        raise KpinError(f"Keyfile not found: {keyfile}")
+    PyKeePass = _import_pykeepass()
+    try:
+        kp = PyKeePass(str(db), keyfile=str(keyfile))
+    except Exception as exc:
+        raise KpinError(
+            f"Could not unlock '{db}' with keyfile '{keyfile}': {exc}"
+        ) from None
+    _check_live_entry(kp, entry_title, str(db), bin_hint=False)
 
+
+def _same_vault_target(a: dict, b: dict) -> bool:
+    def _norm(raw) -> str:
+        if not isinstance(raw, str) or not raw.strip():
+            return ""
+        p = _resolve_portable_path(raw)
+        try:
+            return os.path.normcase(str(p.resolve()))
+        except (OSError, RuntimeError):
+            return os.path.normcase(str(p))
+
+    return (
+        _norm(a.get("db")) == _norm(b.get("db"))
+        and _norm(a.get("keyfile")) == _norm(b.get("keyfile"))
+        and (a.get("entry") or "default") == (b.get("entry") or "default")
+        and _parse_extra(a.get("clean_env_extra")) == _parse_extra(b.get("clean_env_extra"))
+    )
+
+
+def _check_writable_local(local: Path, expected: dict, *, force: bool = False) -> bool:
+    """Validate local .kpin target before any side effects. Returns True if already identical."""
+    if _is_symlink(local):
+        raise KpinError(f"Refusing to write through symlink '{local}'")
+    if _is_dir(local):
+        raise KpinError(f"Refusing to overwrite directory '{local}'")
+    if _exists(local):
+        try:
+            cur = _read_kpin_json(local)
+            same = (
+                _str_field(cur, "name", str(local)) == expected["name"]
+                and _same_vault_target(cur, expected)
+            )
+        except KpinError:
+            same = False
+        if same:
+            return True
+        if not force:
+            raise KpinError(
+                f"Refusing to overwrite existing {local} (pass --force to replace)"
+            )
+    return False
+
+
+def cmd_init(args) -> int:
+    if args.project is not None and not args.project.strip():
+        raise KpinError("Empty project name")
+    name = args.project or Path.cwd().name
+    local = Path.cwd() / LOCAL_FILE
     reg = _registry()
     if name in reg:
         existing = reg[name]
+        if not isinstance(existing, dict):
+            raise KpinError(f"Invalid registry entry for '{name}' in {registry_file()}")
         print(
             f"Project '{name}' is already registered at {existing.get('db')}",
             file=sys.stderr,
@@ -422,12 +601,34 @@ def cmd_init(args) -> int:
                 file=sys.stderr,
             )
             return 1
-        local = Path.cwd() / LOCAL_FILE
-        if not local.exists():
-            local.write_text(json.dumps(existing, indent=2))
+        expected = dict(existing)
+        expected.setdefault("name", name)
+        already = _check_writable_local(local, expected, force=False)
+        if not already:
+            _write_kpin_json(local, existing)
             print(f"Created {local}")
         print(f"Linked to existing vault: {existing.get('db')}")
         return 0
+
+    vault_dir_setting = _setting("vault_dir")
+    key_dir_setting = _setting("key_dir")
+    data = {
+        "name": name,
+        "db": _to_portable_path(vault_dir_setting, f"{name}.kdbx"),
+        "keyfile": _to_portable_path(key_dir_setting, f"{name}.key"),
+        "entry": "default",
+    }
+    db, keyfile = Path(data["db"]).expanduser(), Path(data["keyfile"]).expanduser()
+    if _exists(db) or _exists(keyfile):
+        print(
+            f"Vault already exists for '{name}' at {db} "
+            f"(use 'kpin link --project {name}' to connect it)",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Validate local .kpin before creating keyfile, KDBX, or registry entry
+    _check_writable_local(local, data, force=False)
 
     db.parent.mkdir(parents=True, exist_ok=True)
     keyfile.parent.mkdir(parents=True, exist_ok=True)
@@ -439,19 +640,167 @@ def cmd_init(args) -> int:
     kp = create_database(str(db), keyfile=str(keyfile))
     kp.database_name = name
     kp.add_entry(kp.root_group, data["entry"], username="", password="")
-    kp.save()
+    _save_db(kp, db)
 
+    _write_kpin_json(local, data)
+    print(f"Created {local}")
     reg[name] = data
     _save_registry(reg)
-
-    local = Path.cwd() / LOCAL_FILE
-    if not local.exists():
-        local.write_text(json.dumps(data, indent=2))
-        print(f"Created {local}")
 
     print(f"Created vault: {db}")
     print(f"Keyfile: {keyfile} (keep secret, never sync)")
     print(f"Entry: '{data['entry']}'")
+    return 0
+
+
+def cmd_link(args) -> int:
+    if (args.db is not None) != (args.keyfile is not None):
+        raise KpinError("Pass both --db and --keyfile together")
+    if args.db is not None and (not args.db.strip() or not args.keyfile.strip()):
+        raise KpinError("Empty --db or --keyfile path")
+    if args.project is not None and not args.project.strip():
+        raise KpinError("Empty project name")
+    if args.entry is not None and not args.entry.strip():
+        raise KpinError("Empty entry name: --entry needs a title")
+
+    reg = _registry()
+
+    # Mode 1: `kpin link` with no --project/--db/--keyfile registers existing .kpin
+    if args.project is None and args.db is None:
+        local = _find_local_file()
+        if local is None:
+            raise KpinError(
+                "No .kpin file found here. Pass --project NAME or --db PATH --keyfile PATH."
+            )
+        raw = _read_kpin_json(local)
+        name = _str_field(raw, "name", str(local), default=local.parent.name) or local.parent.name
+        cur_entry = _str_field(raw, "entry", str(local), default="default") or "default"
+        entry = args.entry or cur_entry
+        db_raw = _str_field(raw, "db", str(local))
+        kf_raw = _str_field(raw, "keyfile", str(local))
+        if not db_raw.strip() or not kf_raw.strip():
+            raise KpinError(f"Missing 'db' or 'keyfile' in {local}")
+
+        db = _resolve_portable_path(db_raw)
+        keyfile = _resolve_portable_path(kf_raw)
+        _verify_vault_pair(db, keyfile, entry)
+
+        data = {
+            "name": name,
+            "db": db_raw,
+            "keyfile": kf_raw,
+            "entry": entry,
+        }
+        if "clean_env_extra" in raw:
+            data["clean_env_extra"] = raw["clean_env_extra"]
+
+        local_needs_update = entry != cur_entry
+        if local_needs_update:
+            if not args.force:
+                raise KpinError(
+                    f"{local} already specifies entry '{cur_entry}' (pass --force to update to '{entry}')"
+                )
+            _check_writable_local(local, data, force=True)
+
+        existing = reg.get(name)
+        if existing is not None:
+            if not isinstance(existing, dict):
+                raise KpinError(
+                    f"Invalid registry entry for '{name}' in {registry_file()}"
+                )
+            if _same_vault_target(existing, data) and not local_needs_update:
+                print(f"Already linked '{name}' in {registry_file()}")
+                return 0
+            if not _same_vault_target(existing, data) and not args.force:
+                raise KpinError(
+                    f"Project '{name}' is already registered at {existing.get('db')} "
+                    "(pass --force to update)"
+                )
+
+        if local_needs_update:
+            _write_kpin_json(local, data)
+        reg[name] = data
+        _save_registry(reg)
+        print(f"Registered '{name}' in {registry_file()}")
+        return 0
+
+    # Mode 2: `--project NAME` and/or `--db PATH --keyfile PATH` writes ./.kpin and registers
+    name = args.project or Path.cwd().name
+    existing = reg.get(name)
+    if existing is not None and not isinstance(existing, dict):
+        raise KpinError(f"Invalid registry entry for '{name}' in {registry_file()}")
+
+    if args.db is not None:
+        db_p = Path(args.db).expanduser()
+        kf_p = Path(args.keyfile).expanduser()
+        entry = args.entry or "default"
+        data = {
+            "name": name,
+            "db": _collapse_home(db_p),
+            "keyfile": _collapse_home(kf_p),
+            "entry": entry,
+        }
+        reg_data = dict(data)
+    elif existing is not None:
+        ex_entry = _str_field(existing, "entry", f"registry '{name}'", default="default") or "default"
+        ex_db = _str_field(existing, "db", f"registry '{name}'")
+        ex_kf = _str_field(existing, "keyfile", f"registry '{name}'")
+        if not ex_db.strip() or not ex_kf.strip():
+            raise KpinError(f"Registry entry '{name}' is missing 'db' or 'keyfile'")
+        entry = args.entry or ex_entry
+        data = {
+            "name": name,
+            "db": ex_db,
+            "keyfile": ex_kf,
+            "entry": entry,
+        }
+        if "clean_env_extra" in existing:
+            data["clean_env_extra"] = existing["clean_env_extra"]
+        reg_data = dict(data) if args.force else dict(existing)
+    else:
+        db_str = _to_portable_path(_setting("vault_dir"), f"{name}.kdbx")
+        kf_str = _to_portable_path(_setting("key_dir"), f"{name}.key")
+        db_p = _resolve_portable_path(db_str)
+        kf_p = _resolve_portable_path(kf_str)
+        if not _is_file(db_p) or not _is_file(kf_p):
+            raise KpinError(
+                f"Project '{name}' not in {registry_file()} and no vault found at {db_p}. "
+                f"Pass --db and --keyfile, or run 'kpin init --project {name}'."
+            )
+        entry = args.entry or "default"
+        data = {"name": name, "db": db_str, "keyfile": kf_str, "entry": entry}
+        reg_data = dict(data)
+
+    db = _resolve_portable_path(data["db"])
+    keyfile = _resolve_portable_path(data["keyfile"])
+    _verify_vault_pair(db, keyfile, entry)
+
+    local = Path.cwd() / LOCAL_FILE
+    local_same = _check_writable_local(local, data, force=args.force)
+
+    reg_changed = False
+    if existing is None:
+        reg[name] = reg_data
+        reg_changed = True
+    elif not _same_vault_target(existing, reg_data):
+        if not args.force:
+            raise KpinError(
+                f"Project '{name}' is already registered at {existing.get('db')} "
+                "(pass --force to update)"
+            )
+        reg[name] = reg_data
+        reg_changed = True
+
+    if not local_same:
+        _write_kpin_json(local, data)
+    if reg_changed:
+        _save_registry(reg)
+        print(f"Registered '{name}' in {registry_file()}")
+
+    if local_same:
+        print(f"Already linked '{name}' at {local}")
+    else:
+        print(f"Linked '{name}' -> {local}")
     return 0
 
 
@@ -938,14 +1287,16 @@ def cmd_validate(args) -> int:
     return 1 if missing else 0
 
 
-def _is_git_repo(directory: Path) -> bool:
+def _git_root(directory: Path) -> Path | None:
     r = subprocess.run(
-        ["git", "rev-parse", "--is-inside-work-tree"],
+        ["git", "rev-parse", "--show-toplevel"],
         cwd=str(directory),
         capture_output=True,
         text=True,
     )
-    return r.returncode == 0 and r.stdout.strip() == "true"
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    return Path(r.stdout.strip())
 
 
 def _git_ls_files(directory: Path) -> set[str]:
@@ -981,37 +1332,127 @@ def cmd_scan_audit(args) -> int:
     results: list[tuple[str, str]] = []
     fail = 0
 
-    if not config.db.is_file():
+    db_ok = _is_file(config.db)
+    if not db_ok:
         results.append(("FAIL", f"vault database missing: {config.db}"))
         fail = 1
     else:
         results.append(("OK", f"vault database present: {config.db}"))
 
-    if not config.keyfile.is_file():
+    kf_ok = _is_file(config.keyfile)
+    if not kf_ok:
         results.append(("FAIL", f"keyfile missing: {config.keyfile}"))
         fail = 1
     else:
         results.append(("OK", f"keyfile present: {config.keyfile}"))
         if os.name != "nt":
-            mode = config.keyfile.stat().st_mode & 0o777
-            if mode & 0o077:
-                results.append(("WARN", f"keyfile perms {mode:03o} — should be 600"))
+            try:
+                mode = config.keyfile.stat().st_mode & 0o777
+            except OSError as exc:
+                results.append(("WARN", f"could not read keyfile perms: {exc}"))
             else:
-                results.append(("OK", f"keyfile perms {mode:03o} (600)"))
+                if mode & 0o077:
+                    results.append(("WARN", f"keyfile perms {mode:03o} — should be 600"))
+                else:
+                    results.append(("OK", f"keyfile perms {mode:03o} (600)"))
+
+    if db_ok and kf_ok:
+        PyKeePass = _import_pykeepass()
+        try:
+            kp = PyKeePass(str(config.db), keyfile=str(config.keyfile))
+        except Exception as exc:
+            results.append(("FAIL", f"vault cannot be unlocked with keyfile: {exc}"))
+            fail = 1
+        else:
+            results.append(("OK", "vault unlocks with keyfile"))
+            live = _titled(kp, config.entry, live=True)
+            if len(live) == 1:
+                results.append(("OK", f"entry '{config.entry}' found"))
+            elif len(live) > 1:
+                results.append(
+                    ("FAIL", f"{len(live)} live entries titled '{config.entry}'")
+                )
+                fail = 1
+            elif _titled(kp, config.entry, live=False):
+                results.append(
+                    ("FAIL", f"entry '{config.entry}' is in the Recycle Bin")
+                )
+                fail = 1
+            else:
+                results.append(("FAIL", f"entry '{config.entry}' not found"))
+                fail = 1
+
+    reg = _registry()
+    if config.name not in reg:
+        results.append(
+            (
+                "WARN",
+                f"project '{config.name}' not in {registry_file()} "
+                "(run 'kpin link' to register for --project)",
+            )
+        )
+    else:
+        reg_entry = reg[config.name]
+        if not isinstance(reg_entry, dict):
+            results.append(
+                ("WARN", f"malformed registry entry '{config.name}' in {registry_file()}")
+            )
+        else:
+            r_db = reg_entry.get("db")
+            r_kf = reg_entry.get("keyfile")
+            if (
+                not isinstance(r_db, str)
+                or not r_db.strip()
+                or not isinstance(r_kf, str)
+                or not r_kf.strip()
+            ):
+                results.append(
+                    ("WARN", f"malformed registry entry '{config.name}' in {registry_file()}")
+                )
+            else:
+                try:
+                    reg_db = _resolve_portable_path(r_db).resolve()
+                    reg_kf = _resolve_portable_path(r_kf).resolve()
+                    same_reg = (
+                        reg_db == config.db.resolve()
+                        and reg_kf == config.keyfile.resolve()
+                    )
+                except (OSError, RuntimeError):
+                    same_reg = False
+                if same_reg:
+                    results.append(
+                        ("OK", f"project '{config.name}' registered in {registry_file()}")
+                    )
+                else:
+                    results.append(
+                        (
+                            "WARN",
+                            f"registry entry '{config.name}' in {registry_file()} points to a different vault/keyfile",
+                        )
+                    )
 
     local = _find_local_file()
-    git_root = Path.cwd()
-    if not _is_git_repo(git_root):
+    git_root = _git_root(Path.cwd())
+    if git_root is None:
         if not args.silent:
             results.append(("SKIP", "not a git repo — skipping git checks"))
     else:
         tracked = _git_ls_files(git_root)
-        if local and str(local.relative_to(git_root)) in tracked:
+        local_rel: str | None = None
+        if local is not None:
+            try:
+                local_rel = local.resolve().relative_to(git_root.resolve()).as_posix()
+            except (ValueError, OSError):
+                local_rel = None
+        if local is not None and local_rel is None:
+            if not args.silent:
+                results.append(("SKIP", f".kpin sits outside git repo {git_root}"))
+        elif local is not None and local_rel in tracked:
             results.append(("FAIL", f".kpin is tracked in git: {local}"))
             fail = 1
-        elif local and _git_ignored(git_root, local):
+        elif local is not None and _git_ignored(git_root, local):
             results.append(("OK", ".kpin is gitignored"))
-        elif local:
+        elif local is not None:
             results.append(("WARN", ".kpin is neither tracked nor gitignored"))
 
         leaks = [f for f in tracked if f.endswith((".kdbx", ".key", ".keyx"))]
@@ -1182,6 +1623,10 @@ _LIST_KINDS = {
     "attach": "attachments",
     "attachment": "attachments",
     "attachments": "attachments",
+    "project": "projects",
+    "projects": "projects",
+    "trash": "trash",
+    "bin": "trash",
     "all": "all",
 }
 
@@ -1204,15 +1649,65 @@ def _print_entry_summary(entry) -> None:
             print(f"    {attachment.filename}")
 
 
+def _list_projects() -> int:
+    reg = _registry()
+    if not reg:
+        print(f"No projects registered in {registry_file()}")
+        return 0
+    width = max(len(name) for name in reg)
+    for name in sorted(reg):
+        data = reg[name]
+        if not isinstance(data, dict):
+            print(f"{name:<{width}}  [invalid entry]")
+            continue
+        db_raw = data.get("db") if isinstance(data.get("db"), str) else ""
+        kf_raw = data.get("keyfile") if isinstance(data.get("keyfile"), str) else ""
+        missing = []
+        if not db_raw.strip() or not _is_file(_resolve_portable_path(db_raw)):
+            missing.append("missing db")
+        if not kf_raw.strip() or not _is_file(_resolve_portable_path(kf_raw)):
+            missing.append("missing keyfile")
+        suffix = f"  [{', '.join(missing)}]" if missing else ""
+        print(f"{name:<{width}}  {db_raw.strip() or '<unset>'}{suffix}")
+    return 0
+
+
 def cmd_list(args) -> int:
+    kind = _LIST_KINDS[args.kind or "entries"]
+
+    if kind == "projects":
+        if (
+            args.project is not None
+            or args.config is not None
+            or args.entry is not None
+        ):
+            print(
+                "kpin: error: --project, --config, and --entry cannot be used with 'list projects'",
+                file=sys.stderr,
+            )
+            return 2
+        return _list_projects()
+
+    if kind == "trash" and args.entry is not None:
+        print(
+            "kpin: error: --entry cannot be used with 'list trash'",
+            file=sys.stderr,
+        )
+        return 2
+
     config = resolve_config(args.project, args.config)
     _require(config)
     kp = _open(config)
-    kind = _LIST_KINDS[args.kind or "entries"]
 
     if kind == "entries":
         for entry in kp.entries:
             if not _is_trashed(kp, entry):
+                print(entry.title)
+        return 0
+
+    if kind == "trash":
+        for entry in kp.entries:
+            if _is_trashed(kp, entry):
                 print(entry.title)
         return 0
 
@@ -1311,6 +1806,63 @@ def cmd_rm(args) -> int:
     raise KpinError(f"Unknown rm target: {args.kind}")
 
 
+def cmd_restore(args) -> int:
+    title = _validate_entry_title(args.title, "restore")
+    config = resolve_config(args.project, args.config)
+    _require(config)
+    kp = _open(config)
+
+    trashed = _titled(kp, title, live=False)
+    if not trashed:
+        if _titled(kp, title, live=True):
+            raise KpinError(
+                f"Entry '{title}' is already active (not in the Recycle Bin)"
+            )
+        raise KpinError(f"Entry '{title}' not found in the Recycle Bin of {config.db}")
+    entry = _one(trashed, title, state="trashed")
+
+    if _titled(kp, title, live=True):
+        raise KpinError(
+            f"A live entry titled '{title}' already exists (remove or rename it first)"
+        )
+
+    kp.move_entry(entry, kp.root_group)
+    _save_db(kp, config.db)
+    print(f"Restored entry '{title}'")
+    return 0
+
+
+def cmd_prune(args) -> int:
+    config = resolve_config(args.project, args.config)
+    _require(config)
+    kp = _open(config)
+
+    trashed = [e for e in kp.entries if _is_trashed(kp, e)]
+    if not trashed:
+        print("Recycle Bin is already empty")
+        return 0
+
+    if not args.force:
+        if not _stdin_is_tty():
+            raise KpinError(
+                f"Refusing to purge {_plural(len(trashed), 'trashed entry', 'trashed entries')} "
+                "without an interactive terminal (pass --force)"
+            )
+        if not _confirm(
+            f"Permanently delete {_plural(len(trashed), 'entry', 'entries')} from the Recycle Bin? [y/N] "
+        ):
+            print("Aborted; nothing deleted", file=sys.stderr)
+            return 1
+
+    for entry in trashed:
+        kp.delete_entry(entry)
+    _save_db(kp, config.db)
+    print(
+        f"Purged {_plural(len(trashed), 'entry', 'entries')} from the Recycle Bin"
+    )
+    return 0
+
+
 def cmd_mv(args) -> int:
     config = resolve_config(args.project, args.config)
     _require(config)
@@ -1388,17 +1940,11 @@ def _local_config_path() -> Path:
 
 
 def _read_local_config(path: Path) -> dict:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        raise KpinError(f"Invalid .kpin JSON: {path}")
-    if not isinstance(data, dict):
-        raise KpinError(f".kpin must be a JSON object: {path}")
-    return data
+    return _read_kpin_json(path)
 
 
 def _write_local_config(path: Path, data: dict) -> None:
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    _write_kpin_json(path, data)
 
 
 def cmd_config(args) -> int:
@@ -1498,6 +2044,406 @@ def cmd_config(args) -> int:
     return 0
 
 
+def _prompt_single_secret(label: str) -> str:
+    """Prompt once with echo off; used when opening an existing encrypted bundle."""
+    try:
+        secret = getpass.getpass(f"{label}: ")
+    except (EOFError, KeyboardInterrupt):
+        raise KpinError("Aborted") from None
+    if not secret:
+        raise KpinError("Empty passphrase; aborted")
+    return secret
+
+
+def _plural(count: int, singular: str, plural: str | None = None) -> str:
+    word = singular if count == 1 else (plural or f"{singular}s")
+    return f"{count} {word}"
+
+
+def _dedupe_titles(names: list[str]) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for name in names:
+        if not name or not name.strip():
+            raise KpinError("Empty entry name: --entry needs a title")
+        if name not in seen:
+            seen.add(name)
+            ordered.append(name)
+    return ordered
+
+
+def _is_symlink(path: Path) -> bool:
+    try:
+        return path.is_symlink()
+    except OSError:
+        return False
+
+
+def _is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _validate_entry_title(title: str, flag: str = "--as") -> str:
+    if not title or not title.strip():
+        raise KpinError(f"Empty entry name: {flag} needs a title")
+    _encodable(title)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in title):
+        raise KpinError(f"Invalid characters in {flag} title")
+    return title
+
+
+def _read_attachment_bytes(att, entry_title: str) -> bytes:
+    from pykeepass.exceptions import BinaryError
+
+    try:
+        return att.binary
+    except BinaryError as exc:
+        raise KpinError(
+            f"Broken attachment '{att.filename}' on entry '{entry_title}': {exc}"
+        ) from None
+
+
+def _validate_export_output(raw_output: str, force: bool) -> Path:
+    if not raw_output or not raw_output.strip() or "\x00" in raw_output:
+        raise KpinError("Invalid output path: provide a file path")
+    trailing_sep = raw_output.endswith("/") or (
+        os.sep != "/" and raw_output.endswith(os.sep)
+    )
+    if trailing_sep:
+        raise KpinError(
+            f"Output path '{raw_output}' looks like a directory; provide a file path"
+        )
+    out = Path(raw_output).expanduser()
+    if _is_symlink(out):
+        raise KpinError(f"Refusing to write through symlink '{out}'")
+    if _is_dir(out):
+        raise KpinError(f"Output path '{out}' is a directory; provide a file path")
+    if not force and _exists(out):
+        raise KpinError(
+            f"Refusing to overwrite existing file '{out}' (pass --force to replace)"
+        )
+    return out
+
+
+def _validate_entry_attachments(entry) -> list[tuple[str, bytes]]:
+    seen: set[str] = set()
+    items: list[tuple[str, bytes]] = []
+    for att in entry.attachments:
+        name = _safe_attachment_name(att.filename)
+        if name in seen:
+            raise KpinError(
+                f"Duplicate attachment '{name}' on entry '{entry.title}'. "
+                f"Remove the duplicate in your KeePass client first."
+            )
+        seen.add(name)
+        items.append((name, _read_attachment_bytes(att, entry.title or "")))
+    return items
+
+
+def _live_entries_unique(kp, label: str) -> list:
+    entries = [e for e in kp.entries if not _is_trashed(kp, e)]
+    counts: dict[str, int] = {}
+    for entry in entries:
+        title = entry.title or ""
+        if not title.strip():
+            raise KpinError(f"Found an untitled entry in {label}; give it a title first")
+        counts[title] = counts.get(title, 0) + 1
+    dupes = [title for title, n in counts.items() if n > 1]
+    if dupes:
+        raise KpinError(
+            f"Duplicate live entries titled '{dupes[0]}' in {label}. "
+            f"Rename duplicates in your KeePass client first."
+        )
+    return entries
+
+
+def _write_bundle_bytes(out: Path, payload: bytes, force: bool) -> None:
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise KpinError(
+            f"Could not create output directory for '{out}': {exc}"
+        ) from None
+
+    if _is_symlink(out):
+        raise KpinError(f"Refusing to write through symlink '{out}'")
+
+    if not force:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(str(out), flags, 0o600)
+        except FileExistsError:
+            raise KpinError(
+                f"Refusing to overwrite existing file '{out}' (pass --force to replace)"
+            ) from None
+        except OSError as exc:
+            raise KpinError(f"Could not write bundle '{out}': {exc}") from None
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+        except BaseException:
+            try:
+                os.unlink(str(out))
+            except OSError:
+                pass
+            raise
+        return
+
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=str(out.parent), prefix=".kpin-export-", suffix=".kdbx", delete=False
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(payload)
+        os.chmod(tmp_path, 0o600)
+        if _is_symlink(out):
+            raise KpinError(f"Refusing to write through symlink '{out}'")
+        os.replace(tmp_path, str(out))
+        tmp_path = None
+    except OSError as exc:
+        raise KpinError(f"Could not write bundle '{out}': {exc}") from None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def cmd_export(args) -> int:
+    if args.all_entries and args.entries:
+        raise KpinError("Give either --entry or --all-entries, not both")
+
+    out = _validate_export_output(args.output, args.force)
+    requested_titles = _dedupe_titles(args.entries) if args.entries else None
+    if not _stdin_is_tty():
+        raise KpinError(
+            "Export requires an interactive terminal to prompt for a bundle passphrase"
+        )
+
+    config = resolve_config(args.project, args.config)
+    _require(config)
+    kp = _open(config)
+
+    if args.all_entries:
+        selected = _live_entries_unique(kp, str(config.db))
+        if not selected:
+            raise KpinError(f"No live entries to export in {config.db}")
+    elif requested_titles is not None:
+        selected = [_entry(kp, config, name) for name in requested_titles]
+    else:
+        selected = [_entry(kp, config, None)]
+
+    prepared = [(src, _validate_entry_attachments(src)) for src in selected]
+    passphrase = _encodable(_prompt_secret("Bundle passphrase"))
+
+    from pykeepass import create_database
+
+    bundle = create_database(io.BytesIO(), password=passphrase)
+    bundle.database_name = "kpin-export"
+    attr_count = 0
+    att_count = 0
+    for src, attachments in prepared:
+        dst = bundle.add_entry(
+            bundle.root_group, src.title, username="", password=src.password or ""
+        )
+        for prop in src.custom_properties:
+            dst.set_custom_property(
+                prop,
+                src.get_custom_property(prop) or "",
+                protect=src.is_custom_property_protected(prop),
+            )
+            attr_count += 1
+        for name, data in attachments:
+            bin_id = bundle.add_binary(data)
+            dst.add_attachment(bin_id, name)
+            att_count += 1
+
+    buf = io.BytesIO()
+    bundle.save(buf)
+    _write_bundle_bytes(out, buf.getvalue(), args.force)
+
+    print(
+        f"Exported {_plural(len(selected), 'entry', 'entries')} "
+        f"({_plural(attr_count, 'attribute')}, {_plural(att_count, 'attachment')}) "
+        f"to {out}"
+    )
+    return 0
+
+
+def _open_bundle(bundle_path: Path, passphrase: str):
+    PyKeePass = _import_pykeepass()
+    try:
+        return PyKeePass(str(bundle_path), password=passphrase)
+    except Exception as exc:
+        raise KpinError(f"Failed to open bundle '{bundle_path}': {exc}") from None
+
+
+def _select_bundle_entries(bundle, bundle_path: Path, requested: list[str] | None) -> list:
+    if requested:
+        selected = []
+        for name in requested:
+            live = _titled(bundle, name, live=True)
+            if not live:
+                if _titled(bundle, name, live=False):
+                    raise KpinError(
+                        f"Entry '{name}' is in the bundle Recycle Bin in '{bundle_path}'"
+                    )
+                raise KpinError(f"Entry '{name}' not found in bundle '{bundle_path}'")
+            selected.append(_one(live, name))
+        return selected
+    selected = _live_entries_unique(bundle, f"bundle '{bundle_path}'")
+    if not selected:
+        raise KpinError(f"No live entries found in bundle '{bundle_path}'")
+    return selected
+
+
+def _set_attachment_bytes(kp, entry, name: str, data: bytes, existing=None) -> None:
+    if existing is not None:
+        existing.delete()
+    bin_id = kp.add_binary(data)
+    entry.add_attachment(bin_id, name)
+
+
+def cmd_import(args) -> int:
+    if not args.bundle or not args.bundle.strip() or "\x00" in args.bundle:
+        raise KpinError("Invalid bundle path")
+    bundle_path = Path(args.bundle).expanduser()
+    if not _is_file(bundle_path):
+        raise KpinError(f"Bundle not found: {bundle_path}")
+
+    requested_titles = _dedupe_titles(args.entries) if args.entries else None
+    if args.as_name is not None:
+        _validate_entry_title(args.as_name, "--as")
+        if requested_titles is not None and len(requested_titles) != 1:
+            raise KpinError("--as can only be used when importing a single entry")
+
+    if not _stdin_is_tty():
+        raise KpinError(
+            "Import requires an interactive terminal to prompt for the bundle passphrase"
+        )
+
+    config = resolve_config(args.project, args.config)
+    _require(config)
+    kp = _open(config)
+
+    passphrase = _encodable(_prompt_single_secret("Bundle passphrase"))
+    bundle = _open_bundle(bundle_path, passphrase)
+
+    selected = _select_bundle_entries(bundle, bundle_path, requested_titles)
+    if args.as_name is not None and len(selected) != 1:
+        raise KpinError("--as can only be used when importing a single entry")
+
+    plan: list[tuple[object, str, object | None, list[tuple[str, bytes]]]] = []
+    seen_targets: set[str] = set()
+    for src in selected:
+        attachments = _validate_entry_attachments(src)
+        target_title = (
+            _validate_entry_title(src.title or "", "bundle entry")
+            if args.as_name is None
+            else args.as_name
+        )
+        if target_title in seen_targets:
+            raise KpinError(f"Duplicate target entry title '{target_title}'")
+        seen_targets.add(target_title)
+        target_live = _titled(kp, target_title, live=True)
+        if len(target_live) > 1:
+            _one(target_live, target_title)
+        dst_existing = target_live[0] if target_live else None
+        if dst_existing is not None:
+            for name, _ in attachments:
+                matches = [a for a in dst_existing.attachments if a.filename == name]
+                if len(matches) > 1:
+                    raise KpinError(
+                        f"{len(matches)} attachments on '{target_title}' are named '{name}'. "
+                        f"Remove the duplicate in your KeePass client first."
+                    )
+                if matches:
+                    _read_attachment_bytes(matches[0], target_title)
+        plan.append((src, target_title, dst_existing, attachments))
+
+    prefix = "[dry-run] " if args.dry_run else ""
+    changed = False
+    lines: list[str] = []
+
+    for src, target_title, dst, attachments in plan:
+        is_new = dst is None
+        src_pw = src.password or ""
+
+        if is_new:
+            changed = True
+            lines.append(f"{prefix}Created entry '{target_title}'")
+            if not args.dry_run:
+                dst = kp.add_entry(
+                    kp.root_group, target_title, username="", password=src_pw
+                )
+            if src_pw:
+                lines.append(f"{prefix}Set password on '{target_title}'")
+        else:
+            dst_pw = dst.password or ""
+            if src_pw == dst_pw:
+                lines.append(f"{prefix}Password unchanged on '{target_title}'")
+            else:
+                changed = True
+                if not args.dry_run:
+                    dst.password = src_pw
+                verb = "Cleared" if not src_pw else "Set"
+                lines.append(f"{prefix}{verb} password on '{target_title}'")
+
+        for prop in src.custom_properties:
+            src_val = src.get_custom_property(prop) or ""
+            src_prot = src.is_custom_property_protected(prop)
+            existed = False if is_new else (prop in dst.custom_properties)
+            if existed and (dst.get_custom_property(prop) or "") == src_val:
+                lines.append(f"{prefix}Unchanged {prop} on '{target_title}'")
+            else:
+                changed = True
+                if not args.dry_run:
+                    dst.set_custom_property(prop, src_val, protect=src_prot)
+                verb = "Replaced" if existed else "Added"
+                lines.append(f"{prefix}{verb} {prop} on '{target_title}'")
+
+        for name, data in attachments:
+            existing = (
+                [] if is_new else [a for a in dst.attachments if a.filename == name]
+            )
+            if existing:
+                if existing[0].binary == data:
+                    lines.append(
+                        f"{prefix}Unchanged attachment {name} on '{target_title}'"
+                    )
+                else:
+                    changed = True
+                    if not args.dry_run:
+                        _set_attachment_bytes(kp, dst, name, data, existing=existing[0])
+                    lines.append(
+                        f"{prefix}Replaced attachment {name} on '{target_title}'"
+                    )
+            else:
+                changed = True
+                if not args.dry_run:
+                    _set_attachment_bytes(kp, dst, name, data)
+                lines.append(f"{prefix}Attached {name} to '{target_title}'")
+
+    if changed and not args.dry_run:
+        _save_db(kp, config.db)
+
+    for line in lines:
+        print(line)
+    return 0
+
+
 def cmd_status(args) -> int:
     config = resolve_config(args.project, args.config)
     _require(config)
@@ -1519,7 +2465,7 @@ _TASKS = """Common tasks
   rename               kpin mv entry OLD NEW
   use in a command     kpin run -- node app.js
 
-Vault commands: init, config, status, env, run, validate, scan
+Vault commands: init, link, config, status, env, run, validate, scan, export, import, restore, prune
 """
 
 _COMMAND_HINTS = {
@@ -1545,12 +2491,17 @@ _HANDLERS = {
     "rm": cmd_rm,
     "mv": cmd_mv,
     "init": cmd_init,
+    "link": cmd_link,
     "config": cmd_config,
     "status": cmd_status,
     "env": cmd_env,
     "run": cmd_run,
     "validate": cmd_validate,
     "scan": cmd_scan,
+    "export": cmd_export,
+    "import": cmd_import,
+    "restore": cmd_restore,
+    "prune": cmd_prune,
 }
 
 
@@ -1559,81 +2510,146 @@ def build_parser() -> argparse.ArgumentParser:
         prog="kpin",
         description=__doc__,
         epilog=_TASKS,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=_HelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"kpin {__version__}")
-    sub = parser.add_subparsers(dest="command", metavar="<verb> <noun>")
+    sub = parser.add_subparsers(dest="command", metavar="<command>")
 
-    def common(p, entry=True):
-        p.add_argument("--project", help="project name (registry lookup)")
-        p.add_argument("--config", help="path to a .kpin config file")
+    def common(p, entry=True, suppress_default=False):
+        kw = {"default": argparse.SUPPRESS} if suppress_default else {}
+        p.add_argument("--project", help="project name (registry lookup)", **kw)
+        p.add_argument(
+            "--config", metavar="PATH", help="path to a .kpin config file", **kw
+        )
         if entry:
-            p.add_argument("--entry", help="entry title (default: configured entry)")
+            p.add_argument(
+                "--entry", help="entry title (default: configured entry)", **kw
+            )
 
-    p = sub.add_parser("add", help="add an entry, or write/replace a value")
+    def add_cmd(parent, name: str, summary: str, *, epilog: str | None = None, aliases=()):
+        kwargs = {
+            "help": summary,
+            "description": summary[:1].upper() + summary[1:] + ".",
+            "formatter_class": _HelpFormatter,
+        }
+        if epilog:
+            kwargs["epilog"] = epilog
+        if aliases:
+            kwargs["aliases"] = list(aliases)
+        return parent.add_parser(name, **kwargs)
+
+    p = add_cmd(
+        sub,
+        "add",
+        "add an entry, or write/replace a value",
+        epilog="Example: kpin add attribute KEY --entry prod",
+    )
+    common(p)
     add_kind = p.add_subparsers(dest="kind", required=True, metavar="<noun>")
 
-    ap = add_kind.add_parser("entry", help="create an entry (refuses duplicates)")
-    common(ap, entry=False)
-    ap.add_argument("title", help="entry title")
-
-    ap = add_kind.add_parser(
-        "attribute", aliases=["attr"], help="write or replace an attribute"
+    ap = add_cmd(
+        add_kind,
+        "entry",
+        "create an entry (refuses duplicates)",
+        epilog="Example: kpin add entry prod",
     )
-    common(ap)
-    ap.add_argument("key", help="attribute key")
+    common(ap, entry=False, suppress_default=True)
+    ap.add_argument("title", metavar="TITLE", help="entry title")
+
+    ap = add_cmd(
+        add_kind,
+        "attribute",
+        "write or replace an attribute",
+        aliases=["attr"],
+        epilog="Example: kpin add attribute API_KEY --entry prod",
+    )
+    common(ap, suppress_default=True)
+    ap.add_argument("key", metavar="KEY", help="attribute key")
     ap.add_argument(
         "--value", help="value on the command line (visible in shell history)"
     )
     ap.add_argument("--stdin", action="store_true", help="read value from stdin")
 
-    ap = add_kind.add_parser(
-        "password", aliases=["pw"], help="write or replace the entry password"
+    ap = add_cmd(
+        add_kind,
+        "password",
+        "write or replace the entry password",
+        aliases=["pw"],
+        epilog="Example: kpin add password --entry prod",
     )
-    common(ap)
+    common(ap, suppress_default=True)
     ap.add_argument(
         "--value", help="value on the command line (visible in shell history)"
     )
     ap.add_argument("--stdin", action="store_true", help="read value from stdin")
 
-    ap = add_kind.add_parser(
+    ap = add_cmd(
+        add_kind,
         "attachment",
+        "attach a file (replaces a same-named one)",
         aliases=["attach"],
-        help="attach a file (replaces a same-named one)",
+        epilog="Example: kpin add attachment cert.pem --entry prod",
     )
-    common(ap)
-    ap.add_argument("path", nargs="?", help="file to attach (omit to be prompted)")
+    common(ap, suppress_default=True)
+    ap.add_argument(
+        "path", metavar="PATH", nargs="?", help="file to attach (omit to be prompted)"
+    )
     ap.add_argument("--as", dest="as_name", metavar="NAME", help="stored filename")
 
-    p = sub.add_parser("get", help="reveal one value (human only)")
+    p = add_cmd(
+        sub,
+        "get",
+        "reveal one value (human only)",
+        epilog="Example: kpin get attribute KEY --entry prod",
+    )
+    common(p)
     get_kind = p.add_subparsers(dest="kind", required=True, metavar="<noun>")
 
-    gp = get_kind.add_parser(
-        "attribute", aliases=["attr"], help="print an attribute value"
+    gp = add_cmd(
+        get_kind,
+        "attribute",
+        "print an attribute value",
+        aliases=["attr"],
+        epilog="Example: kpin get attribute API_KEY --entry prod",
     )
-    common(gp)
-    gp.add_argument("key", help="attribute key")
+    common(gp, suppress_default=True)
+    gp.add_argument("key", metavar="KEY", help="attribute key")
 
-    gp = get_kind.add_parser(
-        "password", aliases=["pw"], help="print the entry password"
+    gp = add_cmd(
+        get_kind,
+        "password",
+        "print the entry password",
+        aliases=["pw"],
+        epilog="Example: kpin get password --entry prod",
     )
-    common(gp)
+    common(gp, suppress_default=True)
 
-    gp = get_kind.add_parser(
-        "attachment", aliases=["attach"], help="extract an attachment"
+    gp = add_cmd(
+        get_kind,
+        "attachment",
+        "extract an attachment",
+        aliases=["attach"],
+        epilog="Example: kpin get attachment cert.pem --output ./certs/",
     )
-    common(gp)
-    gp.add_argument("name", help="stored attachment filename")
+    common(gp, suppress_default=True)
+    gp.add_argument("name", metavar="NAME", help="stored attachment filename")
     gp.add_argument(
         "--output",
         help="write here (dir keeps stored name, or exact path); default: stdout",
     )
 
-    p = sub.add_parser("list", aliases=["ls"], help="list names only (no values)")
+    p = add_cmd(
+        sub,
+        "list",
+        "list names only (no values)",
+        aliases=["ls"],
+        epilog="Example: kpin list all --entry prod",
+    )
     common(p)
     p.add_argument(
         "kind",
         nargs="?",
+        metavar="<noun>",
         choices=[
             "entry",
             "entries",
@@ -1643,69 +2659,156 @@ def build_parser() -> argparse.ArgumentParser:
             "attach",
             "attachment",
             "attachments",
+            "project",
+            "projects",
+            "trash",
+            "bin",
             "all",
         ],
-        help="what to list (default: entries)",
+        help="entries | attributes | attachments | projects | trash | all (default: entries)",
     )
 
-    p = sub.add_parser("rm", aliases=["remove", "del"], help="remove one exact thing")
+    p = add_cmd(
+        sub,
+        "rm",
+        "remove one exact thing",
+        aliases=["remove", "del"],
+        epilog="Example: kpin rm attribute KEY --entry prod",
+    )
+    common(p)
     rm_kind = p.add_subparsers(dest="kind", required=True, metavar="<noun>")
 
-    rp = rm_kind.add_parser("entry", help="send an entry to the Recycle Bin")
-    common(rp, entry=False)
-    rp.add_argument("title", help="entry title")
+    rp = add_cmd(
+        rm_kind,
+        "entry",
+        "send an entry to the Recycle Bin",
+        epilog="Example: kpin rm entry staging",
+    )
+    common(rp, entry=False, suppress_default=True)
+    rp.add_argument("title", metavar="TITLE", help="entry title")
     rp.add_argument("--purge", action="store_true", help="delete permanently (no bin)")
     rp.add_argument(
         "--force", action="store_true", help="allow removing the configured entry"
     )
 
-    rp = rm_kind.add_parser("attribute", aliases=["attr"], help="remove an attribute")
-    common(rp)
-    rp.add_argument("key", help="attribute key")
-
-    rp = rm_kind.add_parser(
-        "attachment", aliases=["attach"], help="remove an attachment"
+    rp = add_cmd(
+        rm_kind,
+        "attribute",
+        "remove an attribute",
+        aliases=["attr"],
+        epilog="Example: kpin rm attribute API_KEY --entry prod",
     )
-    common(rp)
-    rp.add_argument("name", help="stored attachment filename")
+    common(rp, suppress_default=True)
+    rp.add_argument("key", metavar="KEY", help="attribute key")
 
-    rp = rm_kind.add_parser("password", aliases=["pw"], help="not possible; explains")
-    common(rp)
-
-    p = sub.add_parser(
-        "mv", aliases=["rename"], help="rename an entry, attribute or attachment"
+    rp = add_cmd(
+        rm_kind,
+        "attachment",
+        "remove an attachment",
+        aliases=["attach"],
+        epilog="Example: kpin rm attachment cert.pem --entry prod",
     )
+    common(rp, suppress_default=True)
+    rp.add_argument("name", metavar="NAME", help="stored attachment filename")
+
+    rp = add_cmd(
+        rm_kind,
+        "password",
+        "not possible; explains",
+        aliases=["pw"],
+    )
+    common(rp, suppress_default=True)
+
+    p = add_cmd(
+        sub,
+        "mv",
+        "rename an entry, attribute or attachment",
+        aliases=["rename"],
+        epilog="Example: kpin mv attribute OLD NEW --entry prod",
+    )
+    common(p)
     mv_kind = p.add_subparsers(dest="kind", required=True, metavar="<noun>")
 
-    mp = mv_kind.add_parser("entry", help="rename an entry")
-    common(mp, entry=False)
-    mp.add_argument("old", help="current title")
-    mp.add_argument("new", help="new title")
+    mp = add_cmd(
+        mv_kind,
+        "entry",
+        "rename an entry",
+        epilog="Example: kpin mv entry staging prod",
+    )
+    common(mp, entry=False, suppress_default=True)
+    mp.add_argument("old", metavar="OLD", help="current title")
+    mp.add_argument("new", metavar="NEW", help="new title")
     mp.add_argument(
         "--force", action="store_true", help="allow renaming the configured entry"
     )
 
-    mp = mv_kind.add_parser("attribute", aliases=["attr"], help="rename an attribute")
-    common(mp)
-    mp.add_argument("old", help="current key")
-    mp.add_argument("new", help="new key")
-
-    mp = mv_kind.add_parser(
-        "attachment", aliases=["attach"], help="rename an attachment"
+    mp = add_cmd(
+        mv_kind,
+        "attribute",
+        "rename an attribute",
+        aliases=["attr"],
+        epilog="Example: kpin mv attribute OLD_KEY NEW_KEY --entry prod",
     )
-    common(mp)
-    mp.add_argument("old", help="current filename")
-    mp.add_argument("new", help="new filename")
+    common(mp, suppress_default=True)
+    mp.add_argument("old", metavar="OLD", help="current key")
+    mp.add_argument("new", metavar="NEW", help="new key")
 
-    mp = mv_kind.add_parser("password", aliases=["pw"], help="not possible; explains")
-    common(mp)
+    mp = add_cmd(
+        mv_kind,
+        "attachment",
+        "rename an attachment",
+        aliases=["attach"],
+        epilog="Example: kpin mv attachment old.pem new.pem --entry prod",
+    )
+    common(mp, suppress_default=True)
+    mp.add_argument("old", metavar="OLD", help="current filename")
+    mp.add_argument("new", metavar="NEW", help="new filename")
 
-    p = sub.add_parser("init", help="create a new project vault")
+    mp = add_cmd(
+        mv_kind,
+        "password",
+        "not possible; explains",
+        aliases=["pw"],
+    )
+    common(mp, suppress_default=True)
+
+    p = add_cmd(
+        sub,
+        "init",
+        "create a new project vault",
+        epilog="Example: kpin init --project my-app",
+    )
     common(p, entry=False)
 
-    p = sub.add_parser("config", help="get/set/show settings (git-config style)")
-    p.add_argument("key", nargs="?")
-    p.add_argument("value", nargs="?")
+    p = add_cmd(
+        sub,
+        "link",
+        "register an existing .kpin or connect an existing vault to this directory",
+        epilog="Example: kpin link --project my-app",
+    )
+    p.add_argument("--project", help="project name (registry lookup or vault_dir)")
+    p.add_argument("--db", help="path to an existing .kdbx database")
+    p.add_argument("--keyfile", help="path to an existing .key keyfile")
+    p.add_argument("--entry", help="entry title (default: configured or 'default')")
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite conflicting local .kpin or registry entry",
+    )
+
+    p = add_cmd(
+        sub,
+        "config",
+        "get/set/show settings (git-config style)",
+        epilog="Example: kpin config vault_dir ~/.kpin",
+    )
+    p.add_argument(
+        "key",
+        nargs="?",
+        metavar="KEY",
+        help="setting name (vault_dir, key_dir, clean_env_extra)",
+    )
+    p.add_argument("value", nargs="?", metavar="VALUE", help="new setting value")
     p.add_argument("--unset", metavar="KEY", help="remove a setting")
     p.add_argument("--show", action="store_true", help="show all settings")
     p.add_argument(
@@ -1719,13 +2822,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="target a specific .kpin file (project-scoped settings)",
     )
 
-    p = sub.add_parser("status", help="show active vault")
+    p = add_cmd(
+        sub,
+        "status",
+        "show active vault",
+        epilog="Example: kpin status --project my-app",
+    )
     common(p, entry=False)
 
-    p = sub.add_parser("env", help="print all attributes as KEY=value (human only)")
+    p = add_cmd(
+        sub,
+        "env",
+        "print all attributes as KEY=value (human only)",
+        epilog="Example: kpin env --entry prod",
+    )
     common(p)
 
-    p = sub.add_parser("run", help="run a command with secrets injected")
+    p = add_cmd(
+        sub,
+        "run",
+        "run a command with secrets injected",
+        epilog="Example: kpin run --entry prod -- ./deploy.sh",
+    )
     common(p)
     p.add_argument(
         "--attach",
@@ -1746,31 +2864,129 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also inject the entry password as $KPIN_PASSWORD (opt-in; leaks it into the child env)",
     )
-    p.add_argument("cmd", nargs=argparse.REMAINDER)
-
-    p = sub.add_parser("validate", help="check required secrets are present")
-    common(p)
-    p.add_argument("keys", nargs="*")
-
-    p = sub.add_parser(
-        "scan", help="audit the vault setup and shell history for secret sprawl"
+    p.add_argument(
+        "cmd",
+        nargs=argparse.REMAINDER,
+        metavar="CMD",
+        help="command and arguments (use -- before child flags)",
     )
-    p.set_defaults(silent=False, project=None, config=None)
-    scan_sub = p.add_subparsers(dest="scan_kind")
-    audit = scan_sub.add_parser(
-        "audit", help="check vault/keyfile/.kpin/git hygiene (default)"
+
+    p = add_cmd(
+        sub,
+        "validate",
+        "check required secrets are present",
+        epilog="Example: kpin validate API_KEY --entry prod",
+    )
+    common(p)
+    p.add_argument(
+        "keys",
+        nargs="*",
+        metavar="KEY",
+        help="required attribute keys (omit to check vault)",
+    )
+
+    p = add_cmd(
+        sub,
+        "scan",
+        "audit the vault setup and shell history for secret sprawl",
+        epilog="Example: kpin scan audit --project my-app",
+    )
+    common(p, entry=False)
+    p.set_defaults(silent=False)
+    scan_sub = p.add_subparsers(dest="scan_kind", metavar="<subcommand>")
+    audit = add_cmd(
+        scan_sub,
+        "audit",
+        "check vault/keyfile/.kpin/git hygiene (default)",
+        epilog="Example: kpin scan audit --project my-app",
     )
     audit.add_argument("--silent", action="store_true", help="suppress SKIP lines")
-    audit.add_argument("--project", help="project name (registry lookup)")
-    audit.add_argument("--config", help="path to a .kpin config file")
-    hist = scan_sub.add_parser("history", help="check shell history for leaked values")
+    common(audit, entry=False, suppress_default=True)
+    hist = add_cmd(
+        scan_sub,
+        "history",
+        "check shell history for leaked values",
+        epilog="Example: kpin scan history --shell zsh",
+    )
     hist.add_argument(
         "--shell", choices=["bash", "zsh", "fish"], help="restrict to one shell"
     )
-    hist.add_argument("--project", help="project name (registry lookup)")
-    hist.add_argument("--config", help="path to a .kpin config file")
+    common(hist, entry=False, suppress_default=True)
 
-    sub.add_parser("help", help="show the task cheat sheet")
+    p = add_cmd(
+        sub,
+        "export",
+        "export entries to a passphrase-encrypted KDBX bundle",
+        epilog="Example: kpin export /tmp/prod.kdbx --entry prod",
+    )
+    p.add_argument("output", metavar="OUTPUT", help="bundle file path (.kdbx)")
+    p.add_argument(
+        "--entry",
+        dest="entries",
+        action="append",
+        metavar="ENTRY",
+        help="entry title to export (repeatable; default: configured entry)",
+    )
+    p.add_argument(
+        "--all-entries",
+        action="store_true",
+        help="export all live entries in the vault",
+    )
+    p.add_argument(
+        "--force", action="store_true", help="overwrite an existing output file"
+    )
+    common(p, entry=False)
+
+    p = add_cmd(
+        sub,
+        "import",
+        "import entries from a passphrase-encrypted KDBX bundle",
+        epilog="Example: kpin import /tmp/prod.kdbx --project my-app --dry-run",
+    )
+    p.add_argument("bundle", metavar="BUNDLE", help="bundle file path (.kdbx)")
+    p.add_argument(
+        "--entry",
+        dest="entries",
+        action="append",
+        metavar="ENTRY",
+        help="entry title to import (repeatable; default: all live entries in bundle)",
+    )
+    p.add_argument(
+        "--as",
+        dest="as_name",
+        metavar="TITLE",
+        help="destination entry title (only valid when importing a single entry)",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="preview changes without modifying the target vault",
+    )
+    common(p, entry=False)
+
+    p = add_cmd(
+        sub,
+        "restore",
+        "restore a trashed entry from the Recycle Bin",
+        epilog="Example: kpin restore staging",
+    )
+    p.add_argument("title", metavar="TITLE", help="entry title in the Recycle Bin")
+    common(p, entry=False)
+
+    p = add_cmd(
+        sub,
+        "prune",
+        "permanently delete all entries in the Recycle Bin",
+        epilog="Example: kpin prune --force",
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="skip confirmation prompt",
+    )
+    common(p, entry=False)
+
+    add_cmd(sub, "help", "show the task cheat sheet")
 
     return parser
 
@@ -1786,6 +3002,16 @@ def dispatch(args) -> int:
         return 2
     if getattr(args, "kind", None):
         args.kind = _NOUN_ALIASES.get(args.kind, args.kind)
+    if (
+        command in ("add", "rm", "mv")
+        and getattr(args, "kind", None) == "entry"
+        and getattr(args, "entry", None) is not None
+    ):
+        print(
+            f"kpin: error: --entry cannot be used with '{command} entry'",
+            file=sys.stderr,
+        )
+        return 2
     return handler(args)
 
 
