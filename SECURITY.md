@@ -41,7 +41,8 @@ and disclosure is coordinated once a fix is available. There is no bug bounty.
 
 - **Secrets reaching stdout, stderr, logs, or agent context** from non-reveal
   commands (`run`, `add`, `rm`, `mv`, `list`, `validate`, `status`, `init`,
-  `config`, `scan`), error or usage messages, and redacted outputs.
+  `config`, `scan`, `link`, `export`, `import`, `restore`, `prune`), error or
+  usage messages, and redacted outputs.
 - **Keyfile and vault path handling:** keyfile permissions (must be created
   `0600` on POSIX), attachment filename traversal, `--output` directory
   escapes, `--attach NAME:@DEST` destination escapes or existing-file/symlink
@@ -63,6 +64,18 @@ and disclosure is coordinated once a fix is available. There is no bug bounty.
   missing tracked vault, keyfile, or `.env` leaks or bad keyfile permissions, or
   `kpin scan history` emitting unredacted values or missing `kpin add|set`
   inline secret leaks.
+- **Bundles (`kpin export` / `kpin import`):** an exported bundle is a
+  passphrase-encrypted copy of the selected entries — password, attributes
+  (including protected flags), and attachments — so in scope is: a bundle
+  written with loose permissions or through a symlink, an existing file
+  overwritten without `--force`, a partial bundle left behind when the write
+  fails, the passphrase accepted from argv, an environment variable or a file
+  instead of the interactive prompt, an empty passphrase accepted, a bundle
+  attachment name escaping its basename on import, an import that writes
+  outside the target vault, and an import that replaces a same-titled entry's
+  password, attributes, or attachments without reporting it (the per-entry
+  `Added`/`Replaced`/`Unchanged` lines and `--dry-run` exist to make that
+  visible).
 
 ### Out of Scope
 
@@ -84,9 +97,20 @@ and disclosure is coordinated once a fix is available. There is no bug bounty.
 - **Keyfile loss or user-initiated syncing:** vaults are keyfile-only; syncing
   `~/.keys/*.key` to cloud storage or git is a deployment error, not a
   vulnerability in `kpin`.
+- **Bundle passphrase strength and the bundle's life after export:** `kpin
+  export` encrypts with the passphrase typed at the interactive prompt (the
+  KDBX crypto itself is upstream, above), but `kpin` cannot judge how strong
+  that passphrase is, cannot control how the file is transported, and cannot
+  delete a bundle the operator leaves on disk. A weak passphrase, a bundle sent
+  over chat or committed to git, or one left in a shared directory is an
+  operational decision — and a leaked bundle is a leaked copy of those entries.
 
 ## Security Model Summary
 
 - One `.kdbx` vault plus a machine-local `0600` `.key` file per project.
 - No network calls and no telemetry.
 - Secrets are injected into one child process only.
+- Bundles (`kpin export`) are the one place `kpin` writes secret material
+  outside a vault: encrypted with a passphrase prompted on the terminal, `0600`,
+  never through a symlink, never overwritten without `--force`. Treat an
+  exported bundle as the entries themselves, not as a redacted artefact.
