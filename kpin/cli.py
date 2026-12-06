@@ -483,21 +483,29 @@ def _entry(kp, config: ProjectConfig, entry_name: str | None = None):
     return _check_live_entry(kp, title, str(config.db), bin_hint=True)
 
 
+def _has_control_chars(value: str) -> bool:
+    return any(
+        ord(ch) < 32 or ord(ch) == 127 or 0x80 <= ord(ch) <= 0x9F for ch in value
+    )
+
+
 def _safe_attachment_name(name: str) -> str:
     """Stored names are joined to --output DIR or --attach NAME:@DIR, so they must be plain basenames."""
     bad = (
         not name
+        or not name.strip()
         or name in (".", "..")
         or name.startswith("~")
         or "/" in name
         or "\\" in name
-        or any(ord(char) < 32 for char in name)
+        or _has_control_chars(name)
     )
     if bad:
         raise KpinError(
             f"Unsafe attachment name {name!r}: use a plain filename with no "
             f"path separators"
         )
+    _encodable(name)
     return name
 
 
@@ -1631,10 +1639,14 @@ _LIST_KINDS = {
 }
 
 
-def _print_entry_summary(entry) -> None:
+def _print_entry_summary(entry, *, bundle: bool = False) -> None:
     """Print an entry's title, password presence, and attribute/attachment names."""
     print(entry.title or "")
-    print(f"  password: {'set' if entry.password else 'unset'}")
+    if bundle and any(t.strip() == _OMIT_PASSWORD_TAG for t in (entry.tags or [])):
+        pw_state = "omitted"
+    else:
+        pw_state = "set" if entry.password else "unset"
+    print(f"  password: {pw_state}")
     props = sorted(entry.custom_properties, key=lambda s: (s.lower(), s))
     if props:
         print("  attributes:")
@@ -1672,8 +1684,102 @@ def _list_projects() -> int:
     return 0
 
 
+def _print_entry_kind(entry, kind: str) -> int:
+    if kind == "attributes":
+        for prop in entry.custom_properties:
+            print(prop)
+        return 0
+    if kind == "attachments":
+        for attachment in entry.attachments:
+            print(attachment.filename)
+        return 0
+    raise KpinError(f"Unknown list target: {kind}")
+
+
+def _validate_bundle_display(entry) -> None:
+    """Validate untrusted bundle item names before printing them to stdout."""
+    _validate_entry_title(entry.title or "", "bundle entry")
+    for prop in entry.custom_properties:
+        _validate_attr_key(prop, "bundle")
+    for att in entry.attachments:
+        _safe_attachment_name(att.filename)
+
+
+def _list_bundle(args, kind: str) -> int:
+    if args.project is not None or args.config is not None:
+        print(
+            "kpin: error: --project and --config cannot be used with --bundle",
+            file=sys.stderr,
+        )
+        return 2
+    if kind in ("projects", "trash"):
+        print(
+            f"kpin: error: --bundle cannot be used with 'list {kind}'",
+            file=sys.stderr,
+        )
+        return 2
+    if not args.bundle.strip() or "\x00" in args.bundle:
+        raise KpinError("Invalid bundle path")
+    bundle_path = Path(args.bundle).expanduser()
+    if not _is_file(bundle_path):
+        raise KpinError(f"Bundle not found: {bundle_path}")
+    if args.entry is not None and not args.entry.strip():
+        raise KpinError("Empty entry name: --entry needs a title")
+    if not _stdin_is_tty():
+        raise KpinError(
+            "Listing a bundle requires an interactive terminal to prompt for the bundle passphrase"
+        )
+
+    passphrase = _encodable(_prompt_single_secret("Bundle passphrase"))
+    bundle = _open_bundle(bundle_path, passphrase)
+    live = _live_entries_unique(bundle, f"bundle '{bundle_path}'")
+    for entry in live:
+        _validate_entry_title(entry.title or "", "bundle entry")
+
+    if kind == "entries":
+        for entry in live:
+            print(entry.title)
+        return 0
+
+    if kind == "all":
+        if args.entry is not None:
+            entries = [
+                _check_live_entry(
+                    bundle, args.entry, f"bundle '{bundle_path}'", bin_hint=False
+                )
+            ]
+        else:
+            entries = sorted(
+                live, key=lambda e: ((e.title or "").lower(), e.title or "")
+            )
+        for entry in entries:
+            _validate_bundle_display(entry)
+        for entry in entries:
+            _print_entry_summary(entry, bundle=True)
+        return 0
+
+    if args.entry is not None:
+        entry = _check_live_entry(
+            bundle, args.entry, f"bundle '{bundle_path}'", bin_hint=False
+        )
+    elif len(live) == 1:
+        entry = live[0]
+    elif not live:
+        raise KpinError(f"No live entries found in bundle '{bundle_path}'")
+    else:
+        raise KpinError(
+            f"Bundle '{bundle_path}' has {len(live)} entries; pass --entry to select one"
+        )
+
+    _validate_bundle_display(entry)
+    return _print_entry_kind(entry, kind)
+
+
 def cmd_list(args) -> int:
     kind = _LIST_KINDS[args.kind or "entries"]
+
+    if getattr(args, "bundle", None) is not None:
+        return _list_bundle(args, kind)
 
     if kind == "projects":
         if (
@@ -1728,18 +1834,7 @@ def cmd_list(args) -> int:
         return 0
 
     entry = _entry(kp, config, args.entry)
-
-    if kind == "attributes":
-        for prop in entry.custom_properties:
-            print(prop)
-        return 0
-
-    if kind == "attachments":
-        for attachment in entry.attachments:
-            print(attachment.filename)
-        return 0
-
-    raise KpinError(f"Unknown list target: {kind}")
+    return _print_entry_kind(entry, kind)
 
 
 def cmd_rm(args) -> int:
@@ -1864,6 +1959,10 @@ def cmd_prune(args) -> int:
 
 
 def cmd_mv(args) -> int:
+    to_entry = getattr(args, "to_entry", None)
+    if to_entry is not None and not to_entry.strip():
+        raise KpinError("Empty entry name: --to needs a title")
+
     config = resolve_config(args.project, args.config)
     _require(config)
     kp = _open(config)
@@ -1884,47 +1983,69 @@ def cmd_mv(args) -> int:
             )
         old = entry.title
         entry.title = new
-        kp.save()
+        _save_db(kp, config.db)
         print(f"Renamed entry '{old}' to '{new}'")
         return 0
 
-    entry = _entry(kp, config, args.entry)
-
     if args.kind == "password":
+        _entry(kp, config, args.entry)
         raise KpinError("A password has no name to rename")
 
+    src = _entry(kp, config, args.entry)
+    dst = _entry(kp, config, to_entry) if to_entry is not None else src
+    same_entry = dst is src or dst.uuid == src.uuid
+
     if args.kind == "attribute":
-        if args.old not in entry.custom_properties:
+        if args.old not in src.custom_properties:
             raise KpinError(
-                f"Attribute '{args.old}' not found on entry '{entry.title}'"
+                f"Attribute '{args.old}' not found on entry '{src.title}'"
             )
-        if args.old == args.new:
-            print(f"Unchanged {args.new} on '{entry.title}'")
+        new_key = args.old if args.new is None else _validate_attr_key(args.new, "new")
+        if same_entry and new_key == args.old:
+            print(f"Unchanged {new_key} on '{src.title}'")
             return 0
-        if args.new in entry.custom_properties:
+        if new_key in dst.custom_properties:
             raise KpinError(
-                f"Attribute '{args.new}' already exists on entry '{entry.title}'"
+                f"Attribute '{new_key}' already exists on entry '{dst.title}'"
             )
-        value = entry.get_custom_property(args.old) or ""
-        entry.set_custom_property(args.new, value)
-        entry.delete_custom_property(args.old)
-        kp.save()
-        print(f"Renamed {args.old} to {args.new} on '{entry.title}'")
+        value = src.get_custom_property(args.old) or ""
+        protected = src.is_custom_property_protected(args.old)
+        dst.set_custom_property(new_key, value, protect=protected)
+        src.delete_custom_property(args.old)
+        _save_db(kp, config.db)
+        if same_entry:
+            print(f"Renamed {args.old} to {new_key} on '{src.title}'")
+        elif new_key == args.old:
+            print(f"Moved {args.old} from '{src.title}' to '{dst.title}'")
+        else:
+            print(f"Moved {args.old} as {new_key} from '{src.title}' to '{dst.title}'")
         return 0
 
     if args.kind == "attachment":
-        attachment = _attachment(entry, args.old)
-        new = _safe_attachment_name(args.new)
-        if args.old == new:
-            print(f"Unchanged attachment {new} on '{entry.title}'")
+        attachment = _attachment(src, args.old)
+        new_name = args.old if args.new is None else _safe_attachment_name(args.new)
+        if same_entry and new_name == args.old:
+            print(f"Unchanged attachment {new_name} on '{src.title}'")
             return 0
-        if any(a.filename == new for a in entry.attachments):
+        if any(a.filename == new_name for a in dst.attachments):
             raise KpinError(
-                f"Attachment '{new}' already exists on entry '{entry.title}'"
+                f"Attachment '{new_name}' already exists on entry '{dst.title}'"
             )
-        attachment.filename = new
-        kp.save()
-        print(f"Renamed attachment {args.old} to {new} on '{entry.title}'")
+        if same_entry:
+            attachment.filename = new_name
+        else:
+            _read_attachment_bytes(attachment, src.title or "")
+            dst.add_attachment(attachment.id, new_name)
+            attachment.delete()
+        _save_db(kp, config.db)
+        if same_entry:
+            print(f"Renamed attachment {args.old} to {new_name} on '{src.title}'")
+        elif new_name == args.old:
+            print(f"Moved attachment {args.old} from '{src.title}' to '{dst.title}'")
+        else:
+            print(
+                f"Moved attachment {args.old} as {new_name} from '{src.title}' to '{dst.title}'"
+            )
         return 0
 
     raise KpinError(f"Unknown mv target: {args.kind}")
@@ -2097,7 +2218,7 @@ def _validate_entry_title(title: str, flag: str = "--as") -> str:
     if not title or not title.strip():
         raise KpinError(f"Empty entry name: {flag} needs a title")
     _encodable(title)
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in title):
+    if _has_control_chars(title):
         raise KpinError(f"Invalid characters in {flag} title")
     return title
 
@@ -2151,14 +2272,19 @@ def _validate_entry_attachments(entry) -> list[tuple[str, bytes]]:
 
 
 _OMIT_PASSWORD_TAG = "kpin:omit-password"
+_RESERVED_ATTR_KEYS = frozenset(
+    {"Title", "UserName", "Password", "URL", "Tags", "IconID", "Times", "History", "Notes", "otp"}
+)
 
 
 def _validate_attr_key(key: str, source: str = "--attr") -> str:
     if not key or not key.strip():
         raise KpinError(f"Empty attribute name: {source} needs a key")
     _encodable(key)
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in key):
+    if _has_control_chars(key) or '"' in key:
         raise KpinError(f"Invalid characters in {source} attribute key")
+    if key in _RESERVED_ATTR_KEYS:
+        raise KpinError(f"Reserved KeePass field name cannot be used as {source} attribute key: '{key}'")
     return key
 
 
@@ -2242,6 +2368,7 @@ def _live_entries_unique(kp, label: str) -> list:
         title = entry.title or ""
         if not title.strip():
             raise KpinError(f"Found an untitled entry in {label}; give it a title first")
+        _validate_entry_title(title, label)
         counts[title] = counts.get(title, 0) + 1
     dupes = [title for title, n in counts.items() if n > 1]
     if dupes:
@@ -2767,6 +2894,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     common(p)
     p.add_argument(
+        "--bundle",
+        metavar="BUNDLE",
+        help="inspect an exported bundle file (.kdbx) instead of a project vault",
+    )
+    p.add_argument(
         "kind",
         nargs="?",
         metavar="<noun>",
@@ -2842,7 +2974,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = add_cmd(
         sub,
         "mv",
-        "rename an entry, attribute or attachment",
+        "rename an entry, attribute or attachment, or move items between entries",
         aliases=["rename"],
         epilog="Example: kpin mv attribute OLD NEW --entry prod",
     )
@@ -2865,24 +2997,46 @@ def build_parser() -> argparse.ArgumentParser:
     mp = add_cmd(
         mv_kind,
         "attribute",
-        "rename an attribute",
+        "rename an attribute or move it to another entry",
         aliases=["attr"],
-        epilog="Example: kpin mv attribute OLD_KEY NEW_KEY --entry prod",
+        epilog="Example: kpin mv attribute KEY --entry dev --to prod",
     )
     common(mp, suppress_default=True)
     mp.add_argument("old", metavar="OLD", help="current key")
-    mp.add_argument("new", metavar="NEW", help="new key")
+    mp.add_argument(
+        "new",
+        nargs="?",
+        metavar="NEW",
+        help="new key (optional when --to is given)",
+    )
+    mp.add_argument(
+        "--to",
+        dest="to_entry",
+        metavar="ENTRY",
+        help="destination entry title (must already exist)",
+    )
 
     mp = add_cmd(
         mv_kind,
         "attachment",
-        "rename an attachment",
+        "rename an attachment or move it to another entry",
         aliases=["attach"],
-        epilog="Example: kpin mv attachment old.pem new.pem --entry prod",
+        epilog="Example: kpin mv attachment key.json --entry dev --to prod",
     )
     common(mp, suppress_default=True)
     mp.add_argument("old", metavar="OLD", help="current filename")
-    mp.add_argument("new", metavar="NEW", help="new filename")
+    mp.add_argument(
+        "new",
+        nargs="?",
+        metavar="NEW",
+        help="new filename (optional when --to is given)",
+    )
+    mp.add_argument(
+        "--to",
+        dest="to_entry",
+        metavar="ENTRY",
+        help="destination entry title (must already exist)",
+    )
 
     mp = add_cmd(
         mv_kind,
@@ -3161,6 +3315,17 @@ def dispatch(args) -> int:
     ):
         print(
             f"kpin: error: --entry cannot be used with '{command} entry'",
+            file=sys.stderr,
+        )
+        return 2
+    if (
+        command == "mv"
+        and getattr(args, "kind", None) in ("attribute", "attachment")
+        and getattr(args, "new", None) is None
+        and getattr(args, "to_entry", None) is None
+    ):
+        print(
+            f"kpin: error: NEW is required unless --to is provided ('mv {args.kind}')",
             file=sys.stderr,
         )
         return 2

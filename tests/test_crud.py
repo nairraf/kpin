@@ -614,3 +614,124 @@ def test_list_trash_restore_and_prune_lifecycle(isolated_env, mock_vault, tmp_pa
     out_live = tmp_path / "live.txt"
     assert run_cli(["get", "attachment", "live.txt", "--output", str(out_live), "--entry", "dup_bin", "--config", cfg])["rc"] == 0
     assert out_live.read_bytes() == b"live-bytes"
+
+
+def test_mv_attribute_and_attachment_to_another_entry(isolated_env, mock_vault, tmp_path):
+    cfg = cfg_of(mock_vault)
+    assert run_cli(["add", "entry", "src_mv", "--config", cfg])["rc"] == 0
+    assert run_cli(["add", "entry", "dst_mv", "--config", cfg])["rc"] == 0
+
+    kp = PyKeePass(str(mock_vault["db"]), keyfile=str(mock_vault["keyfile"]))
+    e_src = kp.find_entries(title="src_mv", first=True)
+    e_src.set_custom_property("PROT_KEY", "prot-val", protect=True)
+    e_src.set_custom_property("PLAIN_KEY", "plain-val", protect=False)
+    e_src.set_custom_property("INPLACE_PROT", "inplace-val", protect=True)
+    e_src.add_attachment(kp.add_binary(b"payload-a"), "a.json")
+    e_src.add_attachment(kp.add_binary(b"payload-b"), "b.json")
+    kp.save()
+    binaries_before = len(PyKeePass(str(mock_vault["db"]), keyfile=str(mock_vault["keyfile"])).binaries)
+
+    # In-place rename preserves Protected flag
+    r_in = run_cli(["mv", "attribute", "INPLACE_PROT", "INPLACE_RENAMED", "--entry", "src_mv", "--config", cfg])
+    assert r_in["rc"] == 0 and "Renamed INPLACE_PROT to INPLACE_RENAMED" in r_in["out"]
+
+    # Move attribute keeping key name
+    r_attr1 = run_cli(["mv", "attribute", "PROT_KEY", "--entry", "src_mv", "--to", "dst_mv", "--config", cfg])
+    assert r_attr1["rc"] == 0
+    assert "Moved PROT_KEY from 'src_mv' to 'dst_mv'" in r_attr1["out"]
+    assert "prot-val" not in r_attr1["out"]
+
+    # Move and rename attribute in one step
+    r_attr2 = run_cli(["mv", "attribute", "PLAIN_KEY", "NEW_PLAIN", "--entry", "src_mv", "--to", "dst_mv", "--config", cfg])
+    assert r_attr2["rc"] == 0
+    assert "Moved PLAIN_KEY as NEW_PLAIN from 'src_mv' to 'dst_mv'" in r_attr2["out"]
+
+    # Move attachment keeping name and move+rename another without duplicating binaries
+    r_att1 = run_cli(["mv", "attachment", "a.json", "--entry", "src_mv", "--to", "dst_mv", "--config", cfg])
+    assert r_att1["rc"] == 0
+    assert "Moved attachment a.json from 'src_mv' to 'dst_mv'" in r_att1["out"]
+
+    r_att2 = run_cli(["mv", "attachment", "b.json", "b2.json", "--entry", "src_mv", "--to", "dst_mv", "--config", cfg])
+    assert r_att2["rc"] == 0
+    assert "Moved attachment b.json as b2.json from 'src_mv' to 'dst_mv'" in r_att2["out"]
+
+    # Moving to same entry without NEW is a clean no-op
+    r_same = run_cli(["mv", "attribute", "INPLACE_RENAMED", "--entry", "src_mv", "--to", "src_mv", "--config", cfg])
+    assert r_same["rc"] == 0 and "Unchanged INPLACE_RENAMED on 'src_mv'" in r_same["out"]
+
+    kp2 = PyKeePass(str(mock_vault["db"]), keyfile=str(mock_vault["keyfile"]))
+    s2 = kp2.find_entries(title="src_mv", first=True)
+    d2 = kp2.find_entries(title="dst_mv", first=True)
+    assert "PROT_KEY" not in s2.custom_properties
+    assert "PLAIN_KEY" not in s2.custom_properties
+    assert s2.is_custom_property_protected("INPLACE_RENAMED") is True
+    assert d2.get_custom_property("PROT_KEY") == "prot-val"
+    assert d2.is_custom_property_protected("PROT_KEY") is True
+    assert d2.get_custom_property("NEW_PLAIN") == "plain-val"
+    assert d2.is_custom_property_protected("NEW_PLAIN") is False
+    assert s2.attachments == []
+    assert {a.filename: a.binary for a in d2.attachments} == {
+        "a.json": b"payload-a",
+        "b2.json": b"payload-b",
+    }
+    assert len(kp2.binaries) == binaries_before
+
+
+def test_mv_to_error_guards(isolated_env, mock_vault):
+    cfg = cfg_of(mock_vault)
+    assert run_cli(["add", "entry", "dst_guard", "--config", cfg])["rc"] == 0
+    assert run_cli(["add", "entry", "trashed_dst", "--config", cfg])["rc"] == 0
+    assert run_cli(["rm", "entry", "trashed_dst", "--config", cfg])["rc"] == 0
+    assert run_cli(["add", "attribute", "COLLIDE", "--value", "src", "--config", cfg])["rc"] == 0
+    assert run_cli(["add", "attribute", "COLLIDE", "--value", "dst", "--entry", "dst_guard", "--config", cfg])["rc"] == 0
+
+    # Omitting NEW without --to exits 2 cleanly for attribute and attachment
+    r_missing_new = run_cli(["mv", "attribute", "COLLIDE", "--config", cfg])
+    assert r_missing_new["rc"] == 2 and "NEW is required" in r_missing_new["err"]
+    r_missing_att_new = run_cli(["mv", "attachment", "x.json", "--config", cfg])
+    assert r_missing_att_new["rc"] == 2 and "NEW is required" in r_missing_att_new["err"]
+
+    # Missing, trashed, or empty --to destination errors cleanly without deleting source
+    r_no_dst = run_cli(["mv", "attribute", "COLLIDE", "--to", "missing_entry", "--config", cfg])
+    assert r_no_dst["rc"] == 1 and "not found" in r_no_dst["err"]
+
+    r_trash_dst = run_cli(["mv", "attribute", "COLLIDE", "--to", "trashed_dst", "--config", cfg])
+    assert r_trash_dst["rc"] == 1 and "Recycle Bin" in r_trash_dst["err"]
+
+    r_empty_to = run_cli(["mv", "attribute", "COLLIDE", "--to", "  ", "--config", cfg])
+    assert r_empty_to["rc"] == 1 and "Empty entry name" in r_empty_to["err"]
+
+    # Collision on destination leaves both entries untouched
+    r_col = run_cli(["mv", "attribute", "COLLIDE", "--to", "dst_guard", "--config", cfg])
+    assert r_col["rc"] == 1 and "already exists" in r_col["err"]
+    assert run_cli(["get", "attribute", "COLLIDE", "--config", cfg])["out"].strip() == "src"
+    assert run_cli(["get", "attribute", "COLLIDE", "--entry", "dst_guard", "--config", cfg])["out"].strip() == "dst"
+
+    # Reserved KeePass field names are rejected cleanly as KpinError (not AssertionError)
+    r_res = run_cli(["mv", "attribute", "COLLIDE", "Password", "--config", cfg])
+    assert r_res["rc"] == 1 and "Reserved KeePass" in r_res["err"]
+
+    # Attachment collision, broken attachment binary, and duplicate dst --to guards
+    kp = PyKeePass(str(mock_vault["db"]), keyfile=str(mock_vault["keyfile"]))
+    e_def = kp.find_entries(title="default", first=True)
+    e_dst = kp.find_entries(title="dst_guard", first=True)
+    e_def.add_attachment(kp.add_binary(b"s"), "dup.json")
+    e_dst.add_attachment(kp.add_binary(b"d"), "dup.json")
+    bad_att = e_def.add_attachment(kp.add_binary(b"x"), "broken.bin")
+    bad_att.id = 999
+    kp.add_entry(kp.root_group, "ambig_dst", username="", password="", force_creation=True)
+    kp.add_entry(kp.root_group, "ambig_dst", username="", password="", force_creation=True)
+    kp.save()
+
+    r_att_col = run_cli(["mv", "attachment", "dup.json", "--to", "dst_guard", "--config", cfg])
+    assert r_att_col["rc"] == 1 and "already exists" in r_att_col["err"]
+
+    r_att_brk = run_cli(["mv", "attachment", "broken.bin", "--to", "dst_guard", "--config", cfg])
+    assert r_att_brk["rc"] == 1 and "Broken attachment" in r_att_brk["err"]
+
+    r_dup_dst = run_cli(["mv", "attribute", "COLLIDE", "--to", "ambig_dst", "--config", cfg])
+    assert r_dup_dst["rc"] == 1 and "2 live entries" in r_dup_dst["err"]
+
+    # --to rejected on mv entry and mv password
+    assert run_cli(["mv", "entry", "dst_guard", "x", "--to", "default", "--config", cfg])["rc"] == 2
+    assert run_cli(["mv", "password", "--to", "dst_guard", "--config", cfg])["rc"] == 2
