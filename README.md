@@ -21,7 +21,7 @@ kpin --version
 ```
 
 ```text
-kpin 0.4.2
+kpin 0.4.3
 ```
 
 Requires Python 3.9+ and `uv` (pykeepass is installed automatically; Linux and macOS tested in CI, Windows untested). No GUI is needed: the vault is a standard KDBX 4 file, so any KeePass-compatible client opens it (KeePassXC, KeePass 2.x, MacPass, KeePassDX, Strongbox).
@@ -109,7 +109,7 @@ All materialized files (both `$VAR` temp files and `@DEST` files) are deleted wh
 | `kpin add attachment PATH` | Attach a file | Human |
 | `kpin add entry TITLE` | Create a named entry | Human |
 | `kpin run -- CMD` | Inject secrets and files | **Yes** |
-| `kpin list [<noun>]` | List names (`entries`, `attributes`, `attachments`, `projects`, `trash`, `all`) | **Yes** |
+| `kpin list [<noun>]` | List names (`entries`, `attributes`, `attachments`, `projects`, `trash`, `all`; or `--bundle BUNDLE`) | **Yes** |
 | `kpin validate [KEY...]` | Check secrets | **Yes** |
 | `kpin export` / `kpin import` | Copy entries via encrypted `.kdbx` bundle | Human |
 | `kpin get` / `kpin env` | Print values | **Never** |
@@ -165,11 +165,12 @@ To move specific entries between separate vaults (or onto a server without synci
 ```bash
 kpin export /tmp/prod.kdbx --entry prod
 kpin export /tmp/dev-backend.kdbx --entry dev --attr DB_URL --attach service-account.json
+kpin list all --bundle /tmp/dev-backend.kdbx
 scp /tmp/prod.kdbx server:/tmp/prod.kdbx
 ssh server 'kpin import /tmp/prod.kdbx --project myapp && rm /tmp/prod.kdbx'
 ```
 
-`kpin import` creates missing entries and upserts password, attributes (including protected flags), and attachments non-destructively (preserving extra target items; use `--dry-run` to preview or `--as TITLE` to rename a single imported entry). On either `export` or `import`, pass repeatable `--attr KEY`, `--attach NAME`, and/or `--password` to transfer only specific items from a single entry — omitting `--password` with `--attr`/`--attach` keeps the target entry's existing password untouched. Entry metadata outside `kpin`'s model (`username`, `URL`, `notes`, `tags`, and history) is not transferred.
+`kpin import` creates missing entries and upserts password, attributes (including protected flags), and attachments non-destructively (preserving extra target items; use `--dry-run` to preview or `--as TITLE` to rename a single imported entry). Use `kpin list [<noun>] --bundle BUNDLE` (for example `kpin ls all --bundle /tmp/dev-backend.kdbx`) to inspect a bundle's entries, password status (`set`, `unset`, or `omitted`), attribute keys, and attachment names before importing. Within a vault, `kpin mv attribute|attachment OLD [NEW] [--entry SRC] --to DST` moves items between existing entries while preserving `Protected` flags. On either `export` or `import`, pass repeatable `--attr KEY`, `--attach NAME`, and/or `--password` to transfer only specific items from a single entry — omitting `--password` with `--attr`/`--attach` keeps the target entry's existing password untouched. Entry metadata outside `kpin`'s model (`username`, `URL`, `notes`, `tags`, and history) is not transferred.
 
 To report a security vulnerability, see [SECURITY.md](SECURITY.md).
 

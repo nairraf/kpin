@@ -824,3 +824,127 @@ def test_selective_export_and_import_error_guards(
     assert r14["rc"] == 1 and "Invalid characters" in r14["err"]
 
     assert dst["db"].read_bytes() == dst_before
+
+
+def test_list_bundle_inspects_without_project_vault(
+    isolated_env, tmp_path, monkeypatch
+):
+    src, _ = _make_dev_source_and_target(tmp_path)
+    full = tmp_path / "inspect_full.kdbx"
+    partial = tmp_path / "inspect_partial.kdbx"
+
+    _mock_prompts(monkeypatch, ["pw1", "pw1"])
+    assert run_cli(["export", str(full), "--config", src["cfg"], "--all-entries"], stdin_tty=True)["rc"] == 0
+
+    _mock_prompts(monkeypatch, ["pw1", "pw1"])
+    assert (
+        run_cli(
+            ["export", str(partial), "--config", src["cfg"], "--entry", "dev", "--attr", "BACKEND_KEY", "--attach", "service-account.json"],
+            stdin_tty=True,
+        )["rc"]
+        == 0
+    )
+
+    # Works with NO .kpin and NO config in isolated_env
+    _mock_prompts(monkeypatch, ["pw1"])
+    r_entries = run_cli(["ls", "--bundle", str(full)], stdin_tty=True)
+    assert r_entries["rc"] == 0, r_entries["err"]
+    assert set(r_entries["out"].splitlines()) == {"default", "dev", "other"}
+
+    _mock_prompts(monkeypatch, ["pw1"])
+    r_all = run_cli(["ls", "all", "--bundle", str(full)], stdin_tty=True)
+    assert r_all["rc"] == 0, r_all["err"]
+    assert "dev\n  password: set\n  attributes:\n    BACKEND_KEY\n    FLUTTER_API\n  attachments:\n    google-services.json\n    service-account.json" in r_all["out"]
+    assert "default\n  password: unset" in r_all["out"]
+    for secret in ("src-dev-pw", "backend-secret", "flutter-secret", "other-pw", "pw1"):
+        assert secret not in r_all["out"] + r_all["err"]
+
+    # Partial bundle reports 'password: omitted' and supports sole-entry attr/attach without --entry
+    _mock_prompts(monkeypatch, ["pw1"])
+    r_part = run_cli(["list", "all", "--bundle", str(partial)], stdin_tty=True)
+    assert r_part["rc"] == 0, r_part["err"]
+    assert "password: omitted" in r_part["out"]
+    assert "BACKEND_KEY" in r_part["out"] and "FLUTTER_API" not in r_part["out"]
+
+    _mock_prompts(monkeypatch, ["pw1"])
+    r_attr = run_cli(["ls", "attr", "--bundle", str(partial)], stdin_tty=True)
+    assert r_attr["rc"] == 0 and r_attr["out"].splitlines() == ["BACKEND_KEY"]
+
+    _mock_prompts(monkeypatch, ["pw1"])
+    r_att = run_cli(["ls", "attach", "--bundle", str(full), "--entry", "dev"], stdin_tty=True)
+    assert r_att["rc"] == 0 and set(r_att["out"].splitlines()) == {
+        "service-account.json",
+        "google-services.json",
+    }
+
+
+def test_list_bundle_error_guards(isolated_env, tmp_path, monkeypatch):
+    src, _ = _make_dev_source_and_target(tmp_path)
+    full = tmp_path / "guard_full.kdbx"
+    _mock_prompts(monkeypatch, ["pw1", "pw1"])
+    assert run_cli(["export", str(full), "--config", src["cfg"], "--all-entries"], stdin_tty=True)["rc"] == 0
+
+    _mock_prompts(monkeypatch, [])
+    assert run_cli(["ls", "--bundle", str(full), "--config", src["cfg"]], stdin_tty=True)["rc"] == 2
+    assert run_cli(["ls", "--bundle", str(full), "--project", "p"], stdin_tty=True)["rc"] == 2
+    assert run_cli(["ls", "projects", "--bundle", str(full)], stdin_tty=True)["rc"] == 2
+    assert run_cli(["ls", "trash", "--bundle", str(full)], stdin_tty=True)["rc"] == 2
+    assert run_cli(["ls", "--bundle", str(tmp_path / "missing.kdbx")], stdin_tty=True)["rc"] == 1
+    assert run_cli(["ls", "--bundle", str(full)], stdin_tty=False)["rc"] == 1
+
+    # Multi-entry bundle attr/attach requires --entry
+    _mock_prompts(monkeypatch, ["pw1"])
+    r_ambig = run_cli(["ls", "attr", "--bundle", str(full)], stdin_tty=True)
+    assert r_ambig["rc"] == 1 and "pass --entry" in r_ambig["err"]
+
+    # Wrong passphrase fails cleanly
+    _mock_prompts(monkeypatch, ["wrong-pw"])
+    assert run_cli(["ls", "--bundle", str(full)], stdin_tty=True)["rc"] == 1
+
+    # Hostile bundle attribute control char rejected before printing
+    bad_bundle = tmp_path / "hostile_ls.kdbx"
+    kp_b = create_database(str(bad_bundle), password="pw1")
+    eb = kp_b.add_entry(kp_b.root_group, "dev", username="", password="p")
+    eb.set_custom_property("EVIL\x7f\nKEY", "v")
+    kp_b.save()
+    _mock_prompts(monkeypatch, ["pw1"])
+    r_evil = run_cli(["ls", "all", "--bundle", str(bad_bundle)], stdin_tty=True)
+    assert r_evil["rc"] == 1 and "Invalid characters" in r_evil["err"]
+    assert "\x7f" not in r_evil["out"] + r_evil["err"]
+
+    # Hostile duplicate bundle entry titles rejected BEFORE printing duplicate title
+    dup_ctrl_bundle = tmp_path / "dup_ctrl.kdbx"
+    kp_dc = create_database(str(dup_ctrl_bundle), password="pw1")
+    kp_dc.add_entry(kp_dc.root_group, "BAD\x7fTITLE", username="", password="p", force_creation=True)
+    kp_dc.add_entry(kp_dc.root_group, "BAD\x7fTITLE", username="", password="p", force_creation=True)
+    kp_dc.save()
+    _mock_prompts(monkeypatch, ["pw1"])
+    r_dc = run_cli(["ls", "all", "--bundle", str(dup_ctrl_bundle)], stdin_tty=True)
+    assert r_dc["rc"] == 1 and "Invalid characters" in r_dc["err"]
+    assert "\x7f" not in r_dc["out"] + r_dc["err"]
+
+    # Hostile bundle attachment name with DEL rejected before printing
+    bad_att_bundle = tmp_path / "bad_att_ls.kdbx"
+    kp_ba = create_database(str(bad_att_bundle), password="pw1")
+    ea = kp_ba.add_entry(kp_ba.root_group, "dev", username="", password="p")
+    ea.add_attachment(kp_ba.add_binary(b"x"), "evil\x7f.json")
+    kp_ba.save()
+    _mock_prompts(monkeypatch, ["pw1"])
+    r_ba = run_cli(["ls", "attach", "--bundle", str(bad_att_bundle)], stdin_tty=True)
+    assert r_ba["rc"] == 1 and "Unsafe attachment name" in r_ba["err"]
+    assert "\x7f" not in r_ba["out"] + r_ba["err"]
+
+    # Directory --bundle rejected and empty (0-live-entry) bundle handled cleanly
+    dir_bundle = tmp_path / "dir_bundle"
+    dir_bundle.mkdir()
+    _mock_prompts(monkeypatch, [])
+    assert run_cli(["ls", "--bundle", str(dir_bundle)], stdin_tty=True)["rc"] == 1
+
+    empty_bundle = tmp_path / "empty.kdbx"
+    create_database(str(empty_bundle), password="pw1").save()
+    _mock_prompts(monkeypatch, ["pw1"])
+    r_emp_list = run_cli(["ls", "all", "--bundle", str(empty_bundle)], stdin_tty=True)
+    assert r_emp_list["rc"] == 0 and r_emp_list["out"] == ""
+    _mock_prompts(monkeypatch, ["pw1"])
+    r_emp_attr = run_cli(["ls", "attr", "--bundle", str(empty_bundle)], stdin_tty=True)
+    assert r_emp_attr["rc"] == 1 and "No live entries" in r_emp_attr["err"]
